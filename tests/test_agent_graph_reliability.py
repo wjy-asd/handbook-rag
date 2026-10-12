@@ -1,0 +1,159 @@
+import unittest
+from types import SimpleNamespace
+
+import src.agent_graph as agent_graph
+
+
+class FakeLLM:
+    def __init__(self, responses):
+        self.responses = iter(responses)
+        self.calls = []
+
+    def invoke(self, prompt):
+        self.calls.append(prompt)
+        response = next(self.responses)
+        if isinstance(response, Exception):
+            raise response
+        return SimpleNamespace(content=response)
+
+
+class FakeEmbedding:
+    def __init__(self):
+        self.queries = []
+
+    def embed_query(self, query):
+        self.queries.append(query)
+        return [0.1, 0.2]
+
+
+class FakeRetriever:
+    def __init__(self, chunks=None, error=None):
+        self.chunks = chunks or [{"content": "学校规定内容", "metadata": {"page": 1}}]
+        self.error = error
+        self.calls = 0
+
+    def query(self, query_embedding, top_k):
+        self.calls += 1
+        if self.error:
+            raise self.error
+        return self.chunks
+
+
+class AgentGraphReliabilityTests(unittest.TestCase):
+    def setUp(self):
+        self.old_llm = agent_graph.llm
+        self.old_embedding = agent_graph.embedding_client
+        self.old_retriever = agent_graph.chroma_client
+        self.embedding = FakeEmbedding()
+        self.retriever = FakeRetriever()
+        agent_graph.embedding_client = self.embedding
+        agent_graph.chroma_client = self.retriever
+
+    def tearDown(self):
+        agent_graph.llm = self.old_llm
+        agent_graph.embedding_client = self.old_embedding
+        agent_graph.chroma_client = self.old_retriever
+
+    def test_evidence_enough_generates_after_one_retrieval(self):
+        llm = FakeLLM([
+            '{"need_retrieval": true, "rewrite_query": "转专业条件"}',
+            '{"enough": true, "new_query": ""}',
+            "满足相关规定。",
+        ])
+        agent_graph.llm = llm
+
+        answer, _ = agent_graph.run_agent("怎么转专业？")
+
+        self.assertEqual(answer, "满足相关规定。")
+        self.assertEqual(self.retriever.calls, 1)
+        self.assertEqual(len(llm.calls), 3)
+
+    def test_insufficient_evidence_retries_with_rewritten_query(self):
+        llm = FakeLLM([
+            '{"need_retrieval": true, "rewrite_query": "转专业"}',
+            '{"enough": false, "new_query": "转专业申请条件和流程"}',
+            '{"enough": true, "new_query": ""}',
+            "找到答案。",
+        ])
+        agent_graph.llm = llm
+
+        answer, _ = agent_graph.run_agent("可以换专业吗？", max_retrieval_attempts=2)
+
+        self.assertEqual(answer, "找到答案。")
+        self.assertEqual(self.retriever.calls, 2)
+        self.assertEqual(self.embedding.queries, ["转专业", "转专业申请条件和流程"])
+
+    def test_max_attempts_returns_refusal_without_third_retrieval(self):
+        llm = FakeLLM([
+            '{"need_retrieval": true, "rewrite_query": "奖学金"}',
+            '{"enough": false, "new_query": "奖学金申请条件"}',
+            '{"enough": false, "new_query": "奖学金评定条件"}',
+        ])
+        agent_graph.llm = llm
+
+        answer, _ = agent_graph.run_agent("奖学金怎么申请？", max_retrieval_attempts=2)
+
+        self.assertEqual(answer, agent_graph.NO_ANSWER_MESSAGE)
+        self.assertEqual(self.retriever.calls, 2)
+        self.assertEqual(len(llm.calls), 3)
+
+    def test_invalid_evidence_json_does_not_allow_generation(self):
+        llm = FakeLLM([
+            '{"need_retrieval": true, "rewrite_query": "处分规定"}',
+            "这不是合法 JSON",
+        ])
+        agent_graph.llm = llm
+
+        answer, _ = agent_graph.run_agent("处分有哪些规定？")
+
+        self.assertEqual(answer, agent_graph.EVIDENCE_DECISION_FAILURE_MESSAGE)
+        self.assertEqual(self.retriever.calls, 1)
+        self.assertEqual(len(llm.calls), 2)
+
+    def test_retriever_error_is_not_reported_as_knowledge_gap(self):
+        retriever = FakeRetriever(error=RuntimeError("isolated retriever failure"))
+        llm = FakeLLM(['{"need_retrieval": true, "rewrite_query": "考勤"}'])
+        agent_graph.chroma_client = retriever
+        agent_graph.llm = llm
+
+        answer, _ = agent_graph.run_agent("考勤规定是什么？")
+
+        self.assertEqual(answer, agent_graph.RETRIEVAL_FAILURE_MESSAGE)
+        self.assertEqual(retriever.calls, 1)
+
+    def test_evidence_model_error_is_not_reported_as_knowledge_gap(self):
+        llm = FakeLLM([
+            '{"need_retrieval": true, "rewrite_query": "学籍"}',
+            RuntimeError("isolated model failure"),
+        ])
+        agent_graph.llm = llm
+
+        answer, _ = agent_graph.run_agent("学籍规定是什么？")
+
+        self.assertEqual(answer, agent_graph.EVIDENCE_DECISION_FAILURE_MESSAGE)
+        self.assertEqual(self.retriever.calls, 1)
+
+    def test_invalid_intent_json_uses_explicit_failure_branch(self):
+        llm = FakeLLM(["not json"])
+        agent_graph.llm = llm
+
+        answer, _ = agent_graph.run_agent("这是一个问题")
+
+        self.assertEqual(answer, agent_graph.DECISION_FAILURE_MESSAGE)
+        self.assertEqual(self.retriever.calls, 0)
+
+    def test_valid_no_retrieval_question_keeps_existing_strategy(self):
+        llm = FakeLLM([
+            '{"need_retrieval": false, "rewrite_query": ""}',
+            "这是闲聊回答。",
+        ])
+        agent_graph.llm = llm
+
+        answer, _ = agent_graph.run_agent("你好")
+
+        self.assertEqual(answer, "这是闲聊回答。")
+        self.assertEqual(self.retriever.calls, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

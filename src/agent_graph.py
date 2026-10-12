@@ -19,6 +19,12 @@ from src.embedding import OllamaEmbedding
 MODEL_NAME = "qwen2.5:7b-instruct-q4_K_M"
 EMBED_MODEL = "bge-m3:latest"
 OLLAMA_BASE_URL = "http://localhost:11434"
+DEFAULT_MAX_RETRIEVAL_ATTEMPTS = 2
+
+NO_ANSWER_MESSAGE = "现有学生制度中暂无足够资料回答该问题。"
+DECISION_FAILURE_MESSAGE = "暂时无法可靠判断该问题的检索范围，请稍后重试。"
+RETRIEVAL_FAILURE_MESSAGE = "知识库检索服务暂时不可用，请稍后重试。"
+EVIDENCE_DECISION_FAILURE_MESSAGE = "暂时无法可靠判断检索证据是否足够，请稍后重试。"
 # ==========================================================
 
 llm = ChatOllama(
@@ -26,7 +32,9 @@ llm = ChatOllama(
     base_url=OLLAMA_BASE_URL,
     temperature=0.1
 )
-chroma_client = ChromaStore()
+# Delay opening Chroma until a retrieval is actually requested.  This keeps
+# importing the graph side-effect free and makes isolated graph tests possible.
+chroma_client = None
 embedding_client = None
 
 # 状态定义
@@ -38,6 +46,10 @@ class AgentState(TypedDict):
     context_chunks: Optional[List[dict]]
     info_enough: Optional[bool]
     final_answer: Optional[str]
+    retrieval_attempts: int
+    retrieval_retries: int
+    max_retrieval_attempts: int
+    failure_reason: Optional[str]
 
 
 def get_weekday() -> str:
@@ -57,8 +69,21 @@ def extract_json(text: str):
             return json.loads(json_str)
         except Exception:
             pass
-    # 解析失败兜底：默认不需要检索
-    return {"need_retrieval": False, "rewrite_query": ""}
+    return None
+
+
+def _max_attempts(state: AgentState) -> int:
+    """Return a safe total-attempt limit, with one attempt as the floor."""
+    try:
+        return max(1, int(state.get("max_retrieval_attempts", DEFAULT_MAX_RETRIEVAL_ATTEMPTS)))
+    except (TypeError, ValueError):
+        return DEFAULT_MAX_RETRIEVAL_ATTEMPTS
+
+
+def _set_failure(state: AgentState, reason: str, message: str) -> AgentState:
+    state["failure_reason"] = reason
+    state["final_answer"] = message
+    return state
 
 
 def judge_intent(state: AgentState) -> AgentState:
@@ -83,22 +108,41 @@ def judge_intent(state: AgentState) -> AgentState:
 3. 无关问题（闲聊、时间、天气、编程等）→ need_retrieval=false，rewrite_query填空字符串
 """
     msg = prompt + f"\n【历史对话】：{history_text}\n【用户当前问题】：{state['query']}"
-    resp = llm.invoke(msg)
-    res = extract_json(resp.content.strip())
+    try:
+        resp = llm.invoke(msg)
+        res = extract_json(resp.content.strip())
+    except Exception:
+        return _set_failure(state, "intent_model_error", DECISION_FAILURE_MESSAGE)
+    if not isinstance(res, dict) or not isinstance(res.get("need_retrieval"), bool):
+        return _set_failure(state, "intent_decision_invalid", DECISION_FAILURE_MESSAGE)
+    rewrite_query = res.get("rewrite_query", "")
+    if not isinstance(rewrite_query, str):
+        return _set_failure(state, "intent_decision_invalid", DECISION_FAILURE_MESSAGE)
     state["need_retrieval"] = res["need_retrieval"]
-    state["retrieve_query"] = res["rewrite_query"]
+    state["retrieve_query"] = rewrite_query
     return state
 
 
 def retrieve_docs(state: AgentState) -> AgentState:
     """节点2：向量检索，首次调用才初始化embedding"""
-    global embedding_client
-    if embedding_client is None:
-        embedding_client = OllamaEmbedding(model_name=EMBED_MODEL)
-    
-    text = state["retrieve_query"]
-    vec = embedding_client.embed_query(text)
-    chunks = chroma_client.query(query_embedding=vec, top_k=4)
+    global embedding_client, chroma_client
+    attempts = int(state.get("retrieval_attempts", 0))
+    max_attempts = _max_attempts(state)
+    if attempts >= max_attempts:
+        return _set_failure(state, "retrieval_limit", NO_ANSWER_MESSAGE)
+
+    state["retrieval_attempts"] = attempts + 1
+    state["retrieval_retries"] = max(0, state["retrieval_attempts"] - 1)
+    try:
+        if embedding_client is None:
+            embedding_client = OllamaEmbedding(model_name=EMBED_MODEL)
+        if chroma_client is None:
+            chroma_client = ChromaStore()
+        text = state["retrieve_query"]
+        vec = embedding_client.embed_query(text)
+        chunks = chroma_client.query(query_embedding=vec, top_k=4)
+    except Exception:
+        return _set_failure(state, "retrieval_error", RETRIEVAL_FAILURE_MESSAGE)
     state["context_chunks"] = chunks
     return state
 
@@ -115,21 +159,19 @@ def judge_enough(state: AgentState) -> AgentState:
 结合历史对话，判断下面文档内容是否足够回答用户当前问题，如果信息不足，优化检索关键词
 """
     msg = prompt + f"\n【历史对话】：{history_text}\n【用户当前问题】：{state['query']}\n【已有文档】：{chunk_text}"
-    resp = llm.invoke(msg)
-    # 清洗解析
-    text = resp.content.strip()
-    text = text.replace("：", ":").replace("，", ",").replace("“", '"').replace("”", '"')
-    match = re.search(r'\{.*?\}', text, re.S)
-    if match:
-        try:
-            res = json.loads(match.group())
-        except Exception:
-            res = {"enough": True, "new_query": ""}
-    else:
-        res = {"enough": True, "new_query": ""}
+    try:
+        resp = llm.invoke(msg)
+        res = extract_json(resp.content.strip())
+    except Exception:
+        return _set_failure(state, "evidence_model_error", EVIDENCE_DECISION_FAILURE_MESSAGE)
+    if not isinstance(res, dict) or not isinstance(res.get("enough"), bool):
+        return _set_failure(state, "evidence_decision_invalid", EVIDENCE_DECISION_FAILURE_MESSAGE)
     state["info_enough"] = res["enough"]
     if not state["info_enough"]:
-        state["retrieve_query"] = res["new_query"]
+        new_query = res.get("new_query")
+        if not isinstance(new_query, str) or not new_query.strip():
+            return _set_failure(state, "evidence_decision_invalid", EVIDENCE_DECISION_FAILURE_MESSAGE)
+        state["retrieve_query"] = new_query
     return state
 
 
@@ -165,6 +207,23 @@ def generate_reply(state: AgentState) -> AgentState:
     return state
 
 
+def no_answer(state: AgentState) -> AgentState:
+    """Explicit terminal branch for insufficient evidence or system failures."""
+    if state.get("final_answer"):
+        return state
+    messages = {
+        "retrieval_limit": NO_ANSWER_MESSAGE,
+        "evidence_insufficient": NO_ANSWER_MESSAGE,
+        "intent_model_error": DECISION_FAILURE_MESSAGE,
+        "intent_decision_invalid": DECISION_FAILURE_MESSAGE,
+        "evidence_model_error": EVIDENCE_DECISION_FAILURE_MESSAGE,
+        "evidence_decision_invalid": EVIDENCE_DECISION_FAILURE_MESSAGE,
+        "retrieval_error": RETRIEVAL_FAILURE_MESSAGE,
+    }
+    state["final_answer"] = messages.get(state.get("failure_reason"), NO_ANSWER_MESSAGE)
+    return state
+
+
 # 构建工作流
 def build_agent_graph():
     workflow = StateGraph(AgentState)
@@ -172,27 +231,44 @@ def build_agent_graph():
     workflow.add_node("retrieve_docs", retrieve_docs)
     workflow.add_node("judge_enough", judge_enough)
     workflow.add_node("generate_reply", generate_reply)
+    workflow.add_node("no_answer", no_answer)
 
     workflow.set_entry_point("judge_intent")
 
     # 是否检索分支
     def route_need_retrieval(s: AgentState):
+        if s.get("failure_reason"):
+            return "no_answer"
         return "retrieve_docs" if s["need_retrieval"] else "generate_reply"
     workflow.add_conditional_edges("judge_intent", route_need_retrieval)
 
     # 资料是否充足分支
     def route_info_enough(s: AgentState):
-        return "generate_reply" if s["info_enough"] else "retrieve_docs"
+        if s.get("failure_reason"):
+            return "no_answer"
+        if s["info_enough"]:
+            return "generate_reply"
+        if s.get("retrieval_attempts", 0) >= _max_attempts(s):
+            s["failure_reason"] = "evidence_insufficient"
+            return "no_answer"
+        return "retrieve_docs"
     workflow.add_conditional_edges("judge_enough", route_info_enough)
 
-    workflow.add_edge("retrieve_docs", "judge_enough")
+    def route_retrieval_result(s: AgentState):
+        return "no_answer" if s.get("failure_reason") else "judge_enough"
+    workflow.add_conditional_edges("retrieve_docs", route_retrieval_result)
     workflow.add_edge("generate_reply", END)
+    workflow.add_edge("no_answer", END)
     return workflow.compile()
 
 
 agent_app = build_agent_graph()
 
-def run_agent(user_query: str, chat_history: List[dict] = None):
+def run_agent(
+        user_query: str,
+        chat_history: List[dict] = None,
+        max_retrieval_attempts: int = DEFAULT_MAX_RETRIEVAL_ATTEMPTS,
+):
     if chat_history is None:
         chat_history = []
     init_state: AgentState = {
@@ -202,7 +278,11 @@ def run_agent(user_query: str, chat_history: List[dict] = None):
         "retrieve_query": "",
         "context_chunks": [],
         "info_enough": None,
-        "final_answer": ""
+        "final_answer": "",
+        "retrieval_attempts": 0,
+        "retrieval_retries": 0,
+        "max_retrieval_attempts": max(1, int(max_retrieval_attempts)),
+        "failure_reason": None,
     }
     res = agent_app.invoke(init_state)
     return res["final_answer"], res["chat_history"]

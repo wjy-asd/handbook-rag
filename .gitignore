@@ -39,6 +39,9 @@ htmlcov/
 *.swo
 
 # ========== RAG项目 向量库&缓存数据（重点！） ==========
+# 原始文档和流水线生成产物不纳入版本控制
+data/raw/
+data/processed/
 # chroma向量数据库缓存
 data/chroma_db/
 artifacts/vector_db/
