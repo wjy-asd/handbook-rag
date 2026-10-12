@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import zipfile
 from pathlib import Path
@@ -18,7 +19,7 @@ DOCX_XML = '''<?xml version="1.0" encoding="UTF-8"?>
 
 
 def main() -> None:
-    base = "http://127.0.0.1:8780"
+    base = os.getenv("RAG_HTTP_BASE", "http://127.0.0.1:8780")
     root = Path(tempfile.mkdtemp(prefix="rag-http-"))
     try:
         txt = root / "notice.txt"
