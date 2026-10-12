@@ -6,6 +6,7 @@
 【改造】只做内存切块，移除内置save_blocks，IO交给上层pipeline/scripts
 """
 import re
+import hashlib
 from typing import List, Dict, Any
 
 
@@ -68,11 +69,161 @@ class HierarchicalTextSplitter:
                 block["type"] = "child"
             else:
                 block["type"] = "parent"
-            # 删除临时字段
-            if "temp_id" in block:
-                del block["temp_id"]
+        # Children were initially linked to a temporary parent ordinal. Once
+        # children are inserted, that ordinal is not necessarily the parent's
+        # final list index. Resolve the temporary relationship before
+        # returning the legacy format.
+        parent_ids = {
+            block.get("temp_id"): index
+            for index, block in enumerate(final_blocks)
+            if block.get("temp_id") is not None and block.get("parent_id") is None
+        }
+        for block in final_blocks:
+            if block.get("parent_id") is not None:
+                block["parent_id"] = parent_ids.get(block["parent_id"], block["parent_id"])
+            block.pop("temp_id", None)
 
         return final_blocks
+
+    def split_page_blocks(
+            self,
+            page_blocks: List[Dict[str, Any]],
+            document_id: str,
+            file_name: str,
+            source: str = None,
+    ) -> List[Dict[str, Any]]:
+        """Split page-preserving blocks into traceable parent/child chunks.
+
+        This is a new page-aware API; ``split_text`` remains unchanged for
+        callers that still need its legacy numeric IDs.
+        """
+        source = source or file_name
+        parents = []
+        current = None
+        current_metadata = {"chapter": "", "article": "", "section": ""}
+
+        def flush():
+            nonlocal current
+            if current and current["content"].strip():
+                current["pageStart"] = min(current["pages"])
+                current["pageEnd"] = max(current["pages"])
+                parents.append(current)
+            current = None
+
+        def start_block(title, level, metadata, page_no):
+            return {
+                "level": level,
+                "title": title,
+                "heading": title,
+                "content": title,
+                "metadata": metadata.copy(),
+                "pages": [page_no],
+                "parserTypes": [],
+                "parent_id": None,
+            }
+
+        for page_block in sorted(page_blocks, key=lambda item: item.get("page", 0)):
+            page_no = page_block.get("page")
+            content = page_block.get("content", "") or ""
+            parser_type = page_block.get("parserType", page_block.get("type", "unknown"))
+            for line in content.splitlines():
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                chapter_match = re.match(r'^第[一二三四五六七八九十百]+章\s*(.+)$', stripped)
+                article_match = re.match(r'^第[一二三四五六七八九十百]+条\s*(.+)$', stripped)
+                if chapter_match:
+                    flush()
+                    current_metadata = {"chapter": stripped, "article": "", "section": ""}
+                    current = start_block(stripped, 0, current_metadata, page_no)
+                elif article_match:
+                    flush()
+                    current_metadata = current_metadata.copy()
+                    current_metadata["article"] = stripped
+                    current = start_block(stripped, 1, current_metadata, page_no)
+                else:
+                    if current is None:
+                        current_metadata = {"chapter": "未分类", "article": "", "section": ""}
+                        current = start_block("未分类", 0, current_metadata, page_no)
+                    if current["content"]:
+                        current["content"] += "\n" + stripped
+                    else:
+                        current["content"] = stripped
+                    if page_no not in current["pages"]:
+                        current["pages"].append(page_no)
+                if current and parser_type not in current["parserTypes"]:
+                    current["parserTypes"].append(parser_type)
+        flush()
+
+        def make_id(kind, content, page_start, page_end, parent_id=None):
+            raw = "|".join([
+                document_id,
+                kind,
+                str(parent_id or ""),
+                str(page_start),
+                str(page_end),
+                content,
+            ])
+            digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:20]
+            return f"{document_id}:{kind}:{digest}"
+
+        result = []
+        for parent in parents:
+            parent_id = make_id("parent", parent["content"], parent["pageStart"], parent["pageEnd"])
+            parser_type = ",".join(parent["parserTypes"]) or "unknown"
+            metadata = {
+                "documentId": document_id,
+                "fileName": file_name,
+                "source": source,
+                "chunkId": parent_id,
+                "parentChunkId": "",
+                "heading": parent["heading"],
+                "chapter": parent["metadata"].get("chapter", ""),
+                "article": parent["metadata"].get("article", ""),
+                "section": parent["metadata"].get("section", ""),
+                "pageStart": parent["pageStart"],
+                "pageEnd": parent["pageEnd"],
+                "parserType": parser_type,
+                "chunkType": "parent",
+            }
+            result.append({
+                "id": parent_id,
+                "chunkId": parent_id,
+                "parentChunkId": None,
+                "parent_id": None,
+                "type": "parent",
+                "chunkType": "parent",
+                "level": parent["level"],
+                "title": parent["title"],
+                "heading": parent["heading"],
+                "content": parent["content"],
+                "metadata": metadata,
+            })
+            if len(parent["content"]) > self.max_chunk_size:
+                for child_content in self._split_into_children(parent, 0):
+                    child_id = make_id(
+                        "child", child_content, parent["pageStart"], parent["pageEnd"], parent_id
+                    )
+                    child_metadata = dict(metadata)
+                    child_metadata.update({
+                        "chunkId": child_id,
+                        "parentChunkId": parent_id,
+                        "chunkType": "child",
+                    })
+                    result.append({
+                        "id": child_id,
+                        "chunkId": child_id,
+                        "parentChunkId": parent_id,
+                        "parent_id": parent_id,
+                        "type": "child",
+                        "chunkType": "child",
+                        "level": parent["level"] + 1,
+                        "title": parent["title"],
+                        "heading": parent["heading"],
+                        "content": child_content,
+                        "metadata": child_metadata,
+                    })
+        return result
 
     def _split_by_structure(self, text: str) -> List[Dict[str, Any]]:
         """

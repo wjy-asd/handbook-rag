@@ -12,8 +12,17 @@ from pdf2image import convert_from_path
 from paddleocr import PaddleOCR
 
 
-# use_logger=False 关闭ppocr所有DEBUG日志
-ocr_engine = PaddleOCR(use_angle_cls=True, lang="ch", use_gpu=False, use_logger=False)
+# PaddleOCR is deliberately lazy-loaded. Importing this module must not
+# initialize a model or download/cache OCR assets.
+ocr_engine = None
+
+
+def _get_ocr_engine():
+    global ocr_engine
+    if ocr_engine is None:
+        # use_logger=False 关闭ppocr所有DEBUG日志
+        ocr_engine = PaddleOCR(use_angle_cls=True, lang="ch", use_gpu=False, use_logger=False)
+    return ocr_engine
 
 
 def ocr_pdf_spec_pages(pdf_path: str, target_pages: list[int]) -> list[dict]:
@@ -21,13 +30,18 @@ def ocr_pdf_spec_pages(pdf_path: str, target_pages: list[int]) -> list[dict]:
     block_id = 0
     total_count = len(target_pages)
     try:
-        # 批量转图（当前实现要求本批页码连续）
-        images = convert_from_path(
-            pdf_path,
-            first_page=target_pages[0],
-            last_page=target_pages[-1]
-        )
-        page_img_map = {p: img for p, img in zip(target_pages, images)}
+        # Convert each requested page independently. A range conversion plus
+        # zip(target_pages, images) mis-maps non-contiguous pages such as
+        # [2, 5, 8].
+        page_img_map = {}
+        for page_no in target_pages:
+            images = convert_from_path(
+                pdf_path,
+                first_page=page_no,
+                last_page=page_no
+            )
+            if images:
+                page_img_map[page_no] = images[0]
     except Exception as e:
         # 批量转图整体失败（如PDF加密、文件损坏、poppler报错）
         err_msg = f"批量转图失败 {str(e)}\n{traceback.format_exc()}"
@@ -51,7 +65,7 @@ def ocr_pdf_spec_pages(pdf_path: str, target_pages: list[int]) -> list[dict]:
         try:
             img_pil = page_img_map[page_no]
             img_np = np.array(img_pil)
-            result = ocr_engine.ocr(img_np, cls=True)
+            result = _get_ocr_engine().ocr(img_np, cls=True)
 
             if result is not None:
                 for res in result:

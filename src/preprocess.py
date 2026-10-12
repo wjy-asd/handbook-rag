@@ -100,3 +100,28 @@ def full_preprocess_blocks(blocks: List[Dict]) -> str:
     text = normalize_structure(text)
     text = merge_hard_line_breaks_v2(text)
     return text
+
+
+def preprocess_page_blocks(blocks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Clean parsed pages without discarding their page-level provenance.
+
+    The legacy ``full_preprocess_blocks`` API intentionally returns plain text
+    and is kept for compatibility.  New ingestion code should use this
+    function so every non-empty page remains traceable to the source parser.
+    """
+    processed = []
+    for block in blocks:
+        page = block.get("page")
+        content = block.get("content", "") or ""
+        content = remove_header_footer(content)
+        content = fix_ocr_errors(content)
+        content = normalize_structure(content)
+        content = merge_hard_line_breaks_v2(content)
+        if not content.strip():
+            continue
+        item = dict(block)
+        item["content"] = content
+        item["page"] = page
+        item["parserType"] = block.get("type", "unknown")
+        processed.append(item)
+    return processed
