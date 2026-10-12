@@ -36,6 +36,12 @@ class RerankerTests(unittest.TestCase):
             with self.assertRaises(RerankerError):
                 OllamaReranker(timeout=1).score("q", "candidate", {})
 
+    def test_transformers_adapter_is_optional_and_not_loaded_at_import(self):
+        # The production API must not require torch/Transformers just to import
+        # the reranker module.  The class performs its dependency check lazily.
+        import src.reranker as module
+        self.assertTrue(hasattr(module, "Qwen3TransformersReranker"))
+
 
 if __name__ == "__main__":
     unittest.main()

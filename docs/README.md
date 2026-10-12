@@ -33,7 +33,8 @@ python scripts/ingest_v2.py --pdf data/raw/handbook.pdf --pages 1,2,3 --output a
 ```
 
 API 依赖在 `requirements.txt` 中，上传支持 PDF、DOCX、TXT 和 Markdown；PDF 仍需
-显式 pages，其他格式使用标题/段落/表格/行号定位。当前验证环境未安装 FastAPI；安装依赖后启动：
+显式 pages，其他格式使用标题/段落/表格/行号定位。已在独立 `env_api_repro`
+环境完成标准 Uvicorn 启动和 localhost HTTP 验证；启动：
 
 ```powershell
 uvicorn src.api:app --host 0.0.0.0 --port 8000
@@ -56,7 +57,11 @@ LangGraph 结构化 Citation 和逐文档删除。真实 Reranker 当前未通�
 ## Docker
 
 `Dockerfile` 和 `docker-compose.yml` 提供最小业务容器配置；Ollama 默认通过
-`host.docker.internal:11434` 访问，模型不打包进镜像。由于当前环境未验证 Docker daemon，容器启动状态仍待验证。
+`host.docker.internal:11434` 访问，模型不打包进镜像。Docker Desktop 的
+`desktop-linux` Context 已实际构建并运行验证：health/ready、TXT 上传、Hybrid、
+结构化 Citation、Ollama 连接和 Chroma 重启持久化均通过。Docker 多格式矩阵中
+DOCX/TXT/Markdown 通过；原始学生手册约 128.3 MB，受到 50 MB 上传限制而被安全拒绝，
+因此不能宣称容器内 PDF OCR 已验收。
 
 ## 安全边界和限制
 

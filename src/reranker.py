@@ -34,6 +34,79 @@ class RerankerError(RuntimeError):
     """Raised when a local reranker cannot return a validated numeric score."""
 
 
+class Qwen3TransformersReranker:
+    """Official Qwen3 yes/no-logit scorer using a local Transformers model.
+
+    The model is intentionally loaded lazily and the optional dependencies are
+    imported only when this adapter is instantiated.  This keeps the normal
+    Ollama/API environment lightweight while providing a real CrossEncoder
+    path when a compatible model is available locally.
+    """
+
+    DEFAULT_INSTRUCTION = "Given a web search query, retrieve relevant passages that answer the query"
+
+    def __init__(self, model_name: str = "Qwen/Qwen3-Reranker-0.6B",
+                 instruction: str = DEFAULT_INSTRUCTION, max_length: int = 2048,
+                 device: str = None):
+        try:
+            import torch
+            from transformers import AutoModelForCausalLM, AutoTokenizer
+        except ImportError as exc:
+            raise RerankerError(
+                "Qwen3 Transformers reranker requires torch and transformers in an isolated environment"
+            ) from exc
+        self._torch = torch
+        self.model_name = model_name
+        self.instruction = instruction
+        self.max_length = max_length
+        self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+        try:
+            self.tokenizer = AutoTokenizer.from_pretrained(model_name, padding_side="left")
+            self.tokenizer.padding_side = "left"
+            self.tokenizer.pad_token = self.tokenizer.eos_token
+            self.model = AutoModelForCausalLM.from_pretrained(model_name)
+            self.model.to(self.device).eval()
+            self.true_token_id = self._single_token_id("yes")
+            self.false_token_id = self._single_token_id("no")
+        except Exception as exc:
+            raise RerankerError(f"无法加载 Qwen3 Transformers reranker: {exc}") from exc
+
+    def _single_token_id(self, value: str) -> int:
+        token_ids = self.tokenizer(value, add_special_tokens=False).input_ids
+        if len(token_ids) != 1:
+            raise RerankerError(f"模型 tokenizer 未将 {value!r} 编码为单一 token")
+        return int(token_ids[0])
+
+    def _format_prompt(self, query: str, content: str) -> str:
+        return (
+            "<|im_start|>system\n"
+            "Judge whether the Document meets the requirements based on the Query and the Instruct provided. "
+            "Note that the answer can only be \"yes\" or \"no\".<|im_end|>\n"
+            "<|im_start|>user\n"
+            f"<Instruct>: {self.instruction}\n\n"
+            f"<Query>: {query}\n\n"
+            f"<Document>: {content}<|im_end|>\n"
+            "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+        )
+
+    def score(self, query: str, content: str, metadata: Dict[str, Any]) -> float:
+        prompt = self._format_prompt(query, content)
+        inputs = self.tokenizer(
+            prompt,
+            return_tensors="pt",
+            truncation=True,
+            max_length=self.max_length,
+        )
+        inputs = {key: value.to(self.device) for key, value in inputs.items()}
+        with self._torch.no_grad():
+            logits = self.model(**inputs).logits[:, -1, :]
+        pair_logits = logits[:, [self.false_token_id, self.true_token_id]]
+        probability = self._torch.softmax(pair_logits, dim=1)[0, 1].item()
+        if not isinstance(probability, (int, float)) or not 0.0 <= float(probability) <= 1.0:
+            raise RerankerError("Qwen3 yes/no logits 未产生有效概率")
+        return float(probability)
+
+
 class OllamaReranker:
     """Strict Ollama adapter; never converts a generation into a score silently."""
     def __init__(self, model_name: str = "sam860/qwen3-reranker:0.6b-Q8_0",

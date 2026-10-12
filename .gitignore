@@ -57,6 +57,7 @@ logs/
 tmp/
 temp/
 env_api_repro/
+env_reranker/
 
 # ========== 系统文件 ==========
 .DS_Store
