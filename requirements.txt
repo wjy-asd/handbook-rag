@@ -22,3 +22,8 @@ pandas>=2.2.2
 
 # === 辅助 ===
 tqdm>=4.66.4
+
+# === Web service (optional for core OCR/index development) ===
+fastapi>=0.110.0
+python-multipart>=0.0.9
+uvicorn[standard]>=0.29.0

@@ -132,7 +132,10 @@ class HybridRetriever:
                 chunk_id=chunk_id,
                 content=item.get("content", ""),
                 metadata=item.get("metadata", {}),
-                score=float(item.get("score", item.get("distance", 0.0))),
+                # Distance is not a probability and must not be treated as a
+                # confidence score; negate it only for descending sort order.
+                score=float(item["score"]) if item.get("score") is not None
+                else -float(item.get("distance", 0.0)),
                 source="vector",
             ))
         return reciprocal_rank_fusion([vector_results, bm25_results], top_k=top_k)

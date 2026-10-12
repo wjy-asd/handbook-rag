@@ -14,6 +14,7 @@ from datetime import datetime
 
 from src.vector_store import ChromaStore
 from src.embedding import OllamaEmbedding
+from src.citation import build_citations, validate_citations, validate_answer_citations, resolve_citation_ids
 
 # ========== 模型配置（和你本地ollama list保持一致） ==========
 MODEL_NAME = "qwen2.5:7b-instruct-q4_K_M"
@@ -25,6 +26,8 @@ NO_ANSWER_MESSAGE = "现有学生制度中暂无足够资料回答该问题。"
 DECISION_FAILURE_MESSAGE = "暂时无法可靠判断该问题的检索范围，请稍后重试。"
 RETRIEVAL_FAILURE_MESSAGE = "知识库检索服务暂时不可用，请稍后重试。"
 EVIDENCE_DECISION_FAILURE_MESSAGE = "暂时无法可靠判断检索证据是否足够，请稍后重试。"
+CITATION_FAILURE_MESSAGE = "检索到的内容来源信息不完整，暂不能安全生成可追溯答案。"
+ANSWER_CITATION_REQUIRED_MESSAGE = "回答缺少可验证的证据引用，暂不能安全生成答案。"
 # ==========================================================
 
 llm = ChatOllama(
@@ -36,6 +39,7 @@ llm = ChatOllama(
 # importing the graph side-effect free and makes isolated graph tests possible.
 chroma_client = None
 embedding_client = None
+retriever_backend = None
 
 # 状态定义
 class AgentState(TypedDict):
@@ -50,6 +54,11 @@ class AgentState(TypedDict):
     retrieval_retries: int
     max_retrieval_attempts: int
     failure_reason: Optional[str]
+    citations: Optional[List[dict]]
+    citation_status: Optional[str]
+    answer_citation_status: Optional[str]
+    answer_citation_ids: Optional[List[str]]
+    answer_status: Optional[str]
 
 
 def get_weekday() -> str:
@@ -86,6 +95,14 @@ def _set_failure(state: AgentState, reason: str, message: str) -> AgentState:
     return state
 
 
+def _safe_non_retrieval_query(query: str) -> bool:
+    """Allow only bounded conversational/time intents to bypass evidence."""
+    text = (query or "").strip().lower()
+    if any(token in text for token in ["星期几", "几号", "今天日期", "现在几点"]):
+        return True
+    return text in {"你好", "您好", "嗨", "hello", "hi", "谢谢", "谢谢你", "再见"}
+
+
 def judge_intent(state: AgentState) -> AgentState:
     """节点1：意图判断，携带完整历史上下文，识别指代问题（承接上文奖学金）"""
     history_text = "\n".join([f"{item['role']}:{item['content']}" for item in state["chat_history"]])
@@ -120,12 +137,17 @@ def judge_intent(state: AgentState) -> AgentState:
         return _set_failure(state, "intent_decision_invalid", DECISION_FAILURE_MESSAGE)
     state["need_retrieval"] = res["need_retrieval"]
     state["retrieve_query"] = rewrite_query
+    if not state["need_retrieval"] and not _safe_non_retrieval_query(state["query"]):
+        # A model's false negative must not turn an arbitrary factual question
+        # into an unsupported free-form answer.
+        state["need_retrieval"] = True
+        state["retrieve_query"] = state["query"]
     return state
 
 
 def retrieve_docs(state: AgentState) -> AgentState:
     """节点2：向量检索，首次调用才初始化embedding"""
-    global embedding_client, chroma_client
+    global embedding_client, chroma_client, retriever_backend
     attempts = int(state.get("retrieval_attempts", 0))
     max_attempts = _max_attempts(state)
     if attempts >= max_attempts:
@@ -134,17 +156,27 @@ def retrieve_docs(state: AgentState) -> AgentState:
     state["retrieval_attempts"] = attempts + 1
     state["retrieval_retries"] = max(0, state["retrieval_attempts"] - 1)
     try:
-        if embedding_client is None:
-            embedding_client = OllamaEmbedding(model_name=EMBED_MODEL)
-        if chroma_client is None:
-            chroma_client = ChromaStore()
         text = state["retrieve_query"]
-        vec = embedding_client.embed_query(text)
-        chunks = chroma_client.query(query_embedding=vec, top_k=4)
+        if retriever_backend is not None:
+            chunks = retriever_backend.retrieve(text, top_k=4)
+        else:
+            if embedding_client is None:
+                embedding_client = OllamaEmbedding(model_name=EMBED_MODEL)
+            if chroma_client is None:
+                chroma_client = ChromaStore()
+            vec = embedding_client.embed_query(text)
+            chunks = chroma_client.query(query_embedding=vec, top_k=4)
     except Exception:
         return _set_failure(state, "retrieval_error", RETRIEVAL_FAILURE_MESSAGE)
     state["context_chunks"] = chunks
+    state["citations"] = build_citations(chunks)
     return state
+
+
+def configure_retriever(backend) -> None:
+    """Inject a vector/hybrid/reranked backend without changing run_agent()."""
+    global retriever_backend
+    retriever_backend = backend
 
 
 def judge_enough(state: AgentState) -> AgentState:
@@ -184,14 +216,21 @@ def generate_reply(state: AgentState) -> AgentState:
     if state["need_retrieval"]:
         chunk_list = []
         for item in state["context_chunks"]:
-            page = item["metadata"].get("page", "未知页码")
-            chunk_list.append(f"【第{page}页】{item['content']}")
+            metadata = item.get("metadata", {})
+            page_start = metadata.get("pageStart", metadata.get("page", "未知"))
+            page_end = metadata.get("pageEnd", page_start)
+            pages = metadata.get("pages")
+            location = f"来源页集合={pages}" if pages else f"第{page_start}-{page_end}页"
+            chunk_id = metadata.get("chunkId", item.get("chunkId", "未知"))
+            chunk_list.append(f"【chunkId={chunk_id}; {location}】{item['content']}")
         context = "\n".join(chunk_list)
         prompt = f"""
 结合历史对话回答用户问题，基于下面广州华商学院制度文档：
 1. 只能使用提供的文档内容，无相关内容就回复【现有学生制度中暂无相关规定】，禁止编造
-2. 回答标注来源页码
-3. 语言简洁，承接上文语义
+ 2. 只输出标准 JSON：{{"answer":"回答", "citationChunkIds":["上下文中的chunkId"]}}
+3. citationChunkIds 只能选择参考文档中真实出现的 chunkId；无法支持时返回空数组和拒答 answer
+4. 不要自行填写文件名或页码，系统会根据 citationChunkIds 补全来源
+5. 语言简洁，承接上文语义
 历史对话：{history_text}
 用户问题：{state['query']}
 参考文档：{context}
@@ -203,7 +242,17 @@ def generate_reply(state: AgentState) -> AgentState:
 用户问题：{state['query']}
 """
     resp = llm.invoke(prompt)
-    state["final_answer"] = resp.content.strip()
+    raw_answer = resp.content.strip()
+    structured = extract_json(raw_answer)
+    if isinstance(structured, dict) and isinstance(structured.get("answer"), str) \
+            and isinstance(structured.get("citationChunkIds"), list) \
+            and all(isinstance(item, str) for item in structured["citationChunkIds"]):
+        state["final_answer"] = structured["answer"].strip()
+        state["answer_citation_ids"] = structured["citationChunkIds"]
+        state["answer_status"] = "structured"
+    else:
+        state["final_answer"] = raw_answer
+        state["answer_status"] = "text_fallback"
     return state
 
 
@@ -219,8 +268,47 @@ def no_answer(state: AgentState) -> AgentState:
         "evidence_model_error": EVIDENCE_DECISION_FAILURE_MESSAGE,
         "evidence_decision_invalid": EVIDENCE_DECISION_FAILURE_MESSAGE,
         "retrieval_error": RETRIEVAL_FAILURE_MESSAGE,
+        "citation_metadata_missing": CITATION_FAILURE_MESSAGE,
+        "answer_citation_invalid": CITATION_FAILURE_MESSAGE,
     }
     state["final_answer"] = messages.get(state.get("failure_reason"), NO_ANSWER_MESSAGE)
+    return state
+
+
+def validate_citation_records(state: AgentState) -> AgentState:
+    """Validate that structured citations belong to actual context chunks."""
+    valid, reason = validate_citations(
+        state.get("citations") or [],
+        state.get("context_chunks") or [],
+    )
+    state["citation_status"] = reason
+    if not valid:
+        state["failure_reason"] = "citation_metadata_missing"
+        state["final_answer"] = CITATION_FAILURE_MESSAGE
+    return state
+
+
+def validate_answer_citation_records(state: AgentState) -> AgentState:
+    """Post-generation provenance check, separate from evidence validation."""
+    if not state.get("need_retrieval"):
+        state["answer_citation_status"] = "not_applicable"
+        return state
+    if state.get("answer_citation_ids") is not None:
+        state["answer_citation_ids"] = resolve_citation_ids(
+            state["answer_citation_ids"], state.get("citations") or []
+        )
+    _valid, reason = validate_answer_citations(
+        state.get("final_answer", ""),
+        state.get("citations") or [],
+        state.get("answer_citation_ids"),
+    )
+    state["answer_citation_status"] = reason
+    if reason == "answer_citation_not_in_context":
+        state["failure_reason"] = "answer_citation_invalid"
+        state["final_answer"] = CITATION_FAILURE_MESSAGE
+    elif reason == "candidate_sources_only":
+        state["failure_reason"] = "answer_citation_missing"
+        state["final_answer"] = ANSWER_CITATION_REQUIRED_MESSAGE
     return state
 
 
@@ -232,6 +320,8 @@ def build_agent_graph():
     workflow.add_node("judge_enough", judge_enough)
     workflow.add_node("generate_reply", generate_reply)
     workflow.add_node("no_answer", no_answer)
+    workflow.add_node("validate_citations", validate_citation_records)
+    workflow.add_node("validate_answer_citations", validate_answer_citation_records)
 
     workflow.set_entry_point("judge_intent")
 
@@ -247,24 +337,31 @@ def build_agent_graph():
         if s.get("failure_reason"):
             return "no_answer"
         if s["info_enough"]:
-            return "generate_reply"
+            return "validate_citations"
         if s.get("retrieval_attempts", 0) >= _max_attempts(s):
             s["failure_reason"] = "evidence_insufficient"
             return "no_answer"
         return "retrieve_docs"
     workflow.add_conditional_edges("judge_enough", route_info_enough)
 
+    def route_citation_validation(s: AgentState):
+        return "no_answer" if s.get("failure_reason") else "generate_reply"
+    workflow.add_conditional_edges("validate_citations", route_citation_validation)
+
     def route_retrieval_result(s: AgentState):
         return "no_answer" if s.get("failure_reason") else "judge_enough"
     workflow.add_conditional_edges("retrieve_docs", route_retrieval_result)
-    workflow.add_edge("generate_reply", END)
+    workflow.add_edge("generate_reply", "validate_answer_citations")
+    def route_answer_citation_validation(s: AgentState):
+        return "no_answer" if s.get("failure_reason") else END
+    workflow.add_conditional_edges("validate_answer_citations", route_answer_citation_validation)
     workflow.add_edge("no_answer", END)
     return workflow.compile()
 
 
 agent_app = build_agent_graph()
 
-def run_agent(
+def run_agent_state(
         user_query: str,
         chat_history: List[dict] = None,
         max_retrieval_attempts: int = DEFAULT_MAX_RETRIEVAL_ATTEMPTS,
@@ -283,6 +380,20 @@ def run_agent(
         "retrieval_retries": 0,
         "max_retrieval_attempts": max(1, int(max_retrieval_attempts)),
         "failure_reason": None,
+        "citations": [],
+        "citation_status": None,
+        "answer_citation_status": None,
+        "answer_citation_ids": None,
+        "answer_status": None,
     }
-    res = agent_app.invoke(init_state)
+    return agent_app.invoke(init_state)
+
+
+def run_agent(
+        user_query: str,
+        chat_history: List[dict] = None,
+        max_retrieval_attempts: int = DEFAULT_MAX_RETRIEVAL_ATTEMPTS,
+):
+    """Backward-compatible answer/history entry point."""
+    res = run_agent_state(user_query, chat_history, max_retrieval_attempts)
     return res["final_answer"], res["chat_history"]

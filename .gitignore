@@ -45,6 +45,8 @@ data/processed/
 # chroma向量数据库缓存
 data/chroma_db/
 artifacts/vector_db/
+artifacts/service_v2/
+artifacts/vector_db_v2/
 # 运行后生成的处理文件（可选：如果想保留chunks样本就注释下面两行）
 # data/processed/*.json
 # data/processed/*.txt

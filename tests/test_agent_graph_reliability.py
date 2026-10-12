@@ -28,7 +28,17 @@ class FakeEmbedding:
 
 class FakeRetriever:
     def __init__(self, chunks=None, error=None):
-        self.chunks = chunks or [{"content": "学校规定内容", "metadata": {"page": 1}}]
+        self.chunks = chunks or [{
+            "content": "学校规定内容",
+            "metadata": {
+                "documentId": "doc-test",
+                "chunkId": "chunk-test",
+                "fileName": "handbook.pdf",
+                "source": "handbook.pdf",
+                "pageStart": 1,
+                "pageEnd": 1,
+            },
+        }]
         self.error = error
         self.calls = 0
 
@@ -58,13 +68,13 @@ class AgentGraphReliabilityTests(unittest.TestCase):
         llm = FakeLLM([
             '{"need_retrieval": true, "rewrite_query": "转专业条件"}',
             '{"enough": true, "new_query": ""}',
-            "满足相关规定。",
+            "满足相关规定。[chunkId=chunk-test]",
         ])
         agent_graph.llm = llm
 
         answer, _ = agent_graph.run_agent("怎么转专业？")
 
-        self.assertEqual(answer, "满足相关规定。")
+        self.assertEqual(answer, "满足相关规定。[chunkId=chunk-test]")
         self.assertEqual(self.retriever.calls, 1)
         self.assertEqual(len(llm.calls), 3)
 
@@ -73,13 +83,13 @@ class AgentGraphReliabilityTests(unittest.TestCase):
             '{"need_retrieval": true, "rewrite_query": "转专业"}',
             '{"enough": false, "new_query": "转专业申请条件和流程"}',
             '{"enough": true, "new_query": ""}',
-            "找到答案。",
+            "找到答案。[chunkId=chunk-test]",
         ])
         agent_graph.llm = llm
 
         answer, _ = agent_graph.run_agent("可以换专业吗？", max_retrieval_attempts=2)
 
-        self.assertEqual(answer, "找到答案。")
+        self.assertEqual(answer, "找到答案。[chunkId=chunk-test]")
         self.assertEqual(self.retriever.calls, 2)
         self.assertEqual(self.embedding.queries, ["转专业", "转专业申请条件和流程"])
 
@@ -153,6 +163,46 @@ class AgentGraphReliabilityTests(unittest.TestCase):
 
         self.assertEqual(answer, "这是闲聊回答。")
         self.assertEqual(self.retriever.calls, 0)
+
+    def test_factual_question_cannot_bypass_retrieval_when_intent_says_false(self):
+        llm = FakeLLM([
+            '{"need_retrieval": false, "rewrite_query": ""}',
+            '{"enough": false, "new_query": "未知事实"}',
+        ])
+        agent_graph.llm = llm
+
+        answer, _ = agent_graph.run_agent("量子力学的最新奖项是什么？", max_retrieval_attempts=1)
+
+        self.assertEqual(answer, agent_graph.NO_ANSWER_MESSAGE)
+        self.assertEqual(self.retriever.calls, 1)
+
+    def test_structured_generation_uses_verified_context_ids(self):
+        llm = FakeLLM([
+            '{"need_retrieval": true, "rewrite_query": "制度"}',
+            '{"enough": true, "new_query": ""}',
+            '{"answer":"依据制度回答", "citationChunkIds":["chunk-test"]}',
+        ])
+        agent_graph.llm = llm
+
+        state = agent_graph.run_agent_state("制度是什么？")
+
+        self.assertEqual(state["final_answer"], "依据制度回答")
+        self.assertEqual(state["answer_status"], "structured")
+        self.assertEqual(state["answer_citation_status"], "verified_provenance_only")
+
+    def test_missing_citation_metadata_does_not_generate_traceability_claim(self):
+        self.retriever = FakeRetriever(chunks=[{"content": "旧索引内容", "metadata": {"page": 1}}])
+        agent_graph.chroma_client = self.retriever
+        llm = FakeLLM([
+            '{"need_retrieval": true, "rewrite_query": "制度"}',
+            '{"enough": true, "new_query": ""}',
+        ])
+        agent_graph.llm = llm
+
+        answer, _ = agent_graph.run_agent("制度是什么？")
+
+        self.assertEqual(answer, agent_graph.CITATION_FAILURE_MESSAGE)
+        self.assertEqual(len(llm.calls), 2)
 
 
 if __name__ == "__main__":

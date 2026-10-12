@@ -9,8 +9,10 @@
 import json
 from pathlib import Path
 from src.parser import smart_parse_pdf
+from src.parser import smart_parse_pdf_pages
 from src.preprocess import full_preprocess_blocks
 from src.splitter import HierarchicalTextSplitter
+from src.document_ingestion import build_page_aware_chunks
 from src.embedding import OllamaEmbedding
 from src.vector_store import ChromaStore
 
@@ -63,6 +65,36 @@ def import_blocks_to_db(blocks_path: str | Path):
     db.add_documents(blocks, embeddings)  # blocks结构包含所有必要字段
     print(f"✅ 入库完成，共 {len(blocks)} 条切片（基于章节/条款切分）")
     return blocks
+
+
+def ingest_pdf_v2(
+        pdf_path: str | Path,
+        file_name: str | None = None,
+        page_numbers: list[int] | None = None,
+        source: str | None = None,
+        document_id: str | None = None,
+        document_hash: str | None = None,
+        out_chunks_path: str | Path | None = None,
+):
+    """Bounded V2 entry point; selected physical pages are mandatory."""
+    if not page_numbers:
+        raise ValueError("V2 ingestion 必须显式提供 page_numbers")
+    pdf_path = Path(pdf_path)
+    file_name = file_name or pdf_path.name
+    blocks = smart_parse_pdf_pages(str(pdf_path), page_numbers)
+    chunks = build_page_aware_chunks(
+        blocks,
+        file_name=file_name,
+        source=source or str(pdf_path),
+        document_id=document_id,
+        document_hash=document_hash,
+    )
+    if out_chunks_path is not None:
+        output = Path(out_chunks_path)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        with output.open("w", encoding="utf-8") as stream:
+            json.dump(chunks, stream, ensure_ascii=False, indent=2)
+    return chunks
 
 
 # 以下为废弃函数（保留以免旧脚本报错，但不再使用）

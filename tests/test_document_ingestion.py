@@ -1,6 +1,9 @@
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
+from src import pipeline
 from src.document_ingestion import build_page_aware_chunks, document_id_for
 from src.parser import pdf_ocr
 from src.preprocess import preprocess_page_blocks
@@ -70,6 +73,22 @@ class DocumentIngestionTests(unittest.TestCase):
         for child in first:
             if child["parent_id"] is not None:
                 self.assertIn(child["parent_id"], parent_ids)
+
+    def test_v2_pipeline_entry_requires_pages_and_writes_only_requested_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "v2" / "chunks.json"
+            with patch.object(pipeline, "smart_parse_pdf_pages", return_value=[
+                {"page": 2, "content": "第一章 总则\n第一条 测试内容", "type": "text"},
+            ]):
+                chunks = pipeline.ingest_pdf_v2(
+                    "fixture.pdf",
+                    page_numbers=[2],
+                    out_chunks_path=output,
+                )
+            self.assertTrue(output.exists())
+            self.assertEqual(chunks[0]["metadata"]["pageStart"], 2)
+            with self.assertRaises(ValueError):
+                pipeline.ingest_pdf_v2("fixture.pdf", page_numbers=[])
 
 
 if __name__ == "__main__":

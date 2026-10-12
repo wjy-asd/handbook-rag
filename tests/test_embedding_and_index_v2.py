@@ -92,6 +92,56 @@ class EmbeddingAndIndexTests(unittest.TestCase):
         with self.assertRaises(V2IndexError):
             store.upsert_chunks([{"id": "bad", "content": "x", "metadata": {}}], [[0.1]])
 
+    def test_real_chroma_v2_persistence_query_upsert_and_delete_in_temp_dir(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = None
+            reopened = None
+            try:
+                path = Path(directory) / "vector_db_v2"
+                store = ChromaV2Store(str(path), "integration_collection")
+                chunks = [
+                    {
+                        "id": "doc-1:c1",
+                        "chunkId": "doc-1:c1",
+                        "content": "alpha",
+                        "metadata": {
+                            "documentId": "doc-1", "chunkId": "doc-1:c1",
+                            "fileName": "fixture.pdf", "source": "fixture.pdf",
+                            "pageStart": 1, "pageEnd": 1,
+                        },
+                    },
+                    {
+                        "id": "doc-2:c1",
+                        "chunkId": "doc-2:c1",
+                        "content": "beta",
+                        "metadata": {
+                            "documentId": "doc-2", "chunkId": "doc-2:c1",
+                            "fileName": "fixture.pdf", "source": "fixture.pdf",
+                            "pageStart": 2, "pageEnd": 2,
+                        },
+                    },
+                ]
+                store.upsert_chunks(chunks, [[1.0, 0.0], [0.0, 1.0]])
+                self.assertEqual(store.count(), 2)
+
+                reopened = ChromaV2Store(str(path), "integration_collection")
+                results = reopened.query_results([1.0, 0.0], top_k=1)
+                self.assertEqual(results[0]["chunkId"], "doc-1:c1")
+
+                updated = dict(chunks[0])
+                updated["content"] = "alpha-updated"
+                reopened.upsert_chunks([updated], [[1.0, 0.0]])
+                self.assertEqual(reopened.count(), 2)
+                reopened.delete_document("doc-1")
+                self.assertEqual(reopened.count(), 1)
+            finally:
+                for owner in (reopened, store):
+                    if owner is not None and hasattr(owner.client, "_system"):
+                        try:
+                            owner.client._system.stop()
+                        except (AttributeError, RuntimeError):
+                            pass
+
 
 if __name__ == "__main__":
     unittest.main()

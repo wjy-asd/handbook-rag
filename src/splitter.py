@@ -183,6 +183,7 @@ class HierarchicalTextSplitter:
                 "section": parent["metadata"].get("section", ""),
                 "pageStart": parent["pageStart"],
                 "pageEnd": parent["pageEnd"],
+                "pages": sorted(set(parent["pages"])),
                 "parserType": parser_type,
                 "chunkType": "parent",
             }

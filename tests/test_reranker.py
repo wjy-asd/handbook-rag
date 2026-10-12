@@ -1,6 +1,6 @@
 import unittest
 
-from src.reranker import CallableReranker, IdentityReranker, rerank
+from src.reranker import CallableReranker, IdentityReranker, RerankerError, rerank
 
 
 class RerankerTests(unittest.TestCase):
@@ -23,6 +23,18 @@ class RerankerTests(unittest.TestCase):
         self.assertEqual(result[0]["originalRank"], 2)
         self.assertEqual(result[0]["retrievalSources"], ["vector", "bm25"])
         self.assertEqual(result[0]["rerankScore"], 1.0)
+
+    def test_real_adapter_contract_is_strict_about_missing_score(self):
+        # A generation that returns {} is not a reranker result.
+        from unittest.mock import patch
+        from src.reranker import OllamaReranker
+        response = type("Response", (), {
+            "json": lambda self: {"response": "{}"},
+            "raise_for_status": lambda self: None,
+        })()
+        with patch("src.reranker.requests.post", return_value=response):
+            with self.assertRaises(RerankerError):
+                OllamaReranker(timeout=1).score("q", "candidate", {})
 
 
 if __name__ == "__main__":

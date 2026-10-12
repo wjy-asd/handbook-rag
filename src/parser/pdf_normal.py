@@ -109,5 +109,33 @@ def smart_parse_pdf(pdf_path: str) -> List[Dict]:
     return final_list
 
 
+def smart_parse_pdf_pages(pdf_path: str, page_numbers: List[int]) -> List[Dict]:
+    """Parse only selected physical PDF pages for bounded V2 ingestion."""
+    if not page_numbers:
+        raise ValueError("page_numbers 不能为空；V2 入口禁止隐式处理完整 PDF")
+    requested = sorted(set(int(page) for page in page_numbers))
+    text_result_map = {}
+    ocr_page_list = []
+    import pdfplumber
+
+    with pdfplumber.open(pdf_path) as pdf:
+        for page_idx in requested:
+            if page_idx < 1 or page_idx > len(pdf.pages):
+                raise ValueError(f"页码超出范围: {page_idx}")
+            info = parse_single_page(pdf.pages[page_idx - 1])
+            if info["valid_len"] >= 100:
+                text_result_map[page_idx] = {
+                    "page": page_idx,
+                    "content": info["raw"],
+                    "type": "text",
+                }
+            else:
+                ocr_page_list.append(page_idx)
+
+    final_list = list(text_result_map.values())
+    final_list.extend(run_ocr_batch(pdf_path, ocr_page_list, 50))
+    return sorted(final_list, key=lambda item: item["page"])
+
+
 if __name__ == "__main__":
     pass
