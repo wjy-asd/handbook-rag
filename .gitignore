@@ -1,0 +1,60 @@
+# ========== Python 通用忽略 ==========
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+env/
+venv/
+.venv/
+env_ocr/
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+*.egg-info/
+.installed.cfg
+*.egg
+.pytest_cache/
+.coverage
+htmlcov/
+.mypy_cache/
+
+# ========== UV包管理（你项目用到uv.lock/pyproject.toml保留） ==========
+# uv.lock、pyproject.toml 建议提交，不要忽略
+
+# ========== VSCode 编辑器配置 ==========
+.vscode/
+!.vscode/settings.json
+!.vscode/extensions.json
+.idea/
+*.swp
+*.swo
+
+# ========== RAG项目 向量库&缓存数据（重点！） ==========
+# chroma向量数据库缓存
+data/chroma_db/
+artifacts/vector_db/
+# 运行后生成的处理文件（可选：如果想保留chunks样本就注释下面两行）
+# data/processed/*.json
+# data/processed/*.txt
+
+# ========== 日志、临时文件 ==========
+logs/
+*.log
+tmp/
+temp/
+
+# ========== 系统文件 ==========
+.DS_Store
+Thumbs.db
+
+# ========== 本地私有配置（如果后续新增config.yaml有密钥可以放开） ==========
+# config/config.yaml

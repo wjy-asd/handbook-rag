@@ -1,0 +1,53 @@
+name: Local‑Ollama‑Qwen
+version: 1.0.0
+schema: v1
+defaultModel: Qwen2.5‑7B‑Q4KM
+
+tabAutocompleteModel: null
+models:
+  - name: Qwen2.5‑7B‑Q4KM
+    provider: ollama
+    model: qwen2.5:7b-instruct-q4_K_M
+    roles:
+      - chat
+      - edit
+      - apply
+
+# OCR 配置
+ocr:
+  poppler_path: "E:/Release/poppler-26.02.0/Library/bin"
+
+# 向量数据库配置
+vector_db:
+  persist_directory: "output/rag_vector_db"
+  collection_name: "student_handbook"
+
+# 嵌入模型配置
+embedding:
+  model_name: "bge-m3"
+  ollama_base_url: "http://localhost:11434"
+
+# LLM生成模型配置
+llm:
+  model_name: "qwen2.5:7b-instruct-q4_K_M"
+  ollama_base_url: "http://localhost:11434"
+
+# Reranker 重排序模型配置
+reranker:
+  model_name: "qwen3-reranker"
+  ollama_base_url: "http://localhost:11434"
+
+# 文本分块配置
+chunk:
+  chunk_size: 512
+  chunk_overlap: 80
+
+# 检索参数
+retrieval:
+  top_k: 5
+  rerank_top_k: 3
+
+# PDF 文件路径
+pdf:
+  raw_file_path: "data/raw/学生手册（2025年修订）.pdf"
+  ocr_export_path: "data/processed/ocr_result.json"
