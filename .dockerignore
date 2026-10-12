@@ -1,0 +1,44 @@
+# Source-control and local development state
+.git/
+.gitignore
+.vscode/
+.uv-cache/
+.venv/
+env/
+venv/
+env_ocr/
+env_api_repro/
+
+# Runtime data and document assets; the service uses a named volume instead
+data/
+artifacts/
+logs/
+eval/
+tmp/
+temp/
+*.pdf
+*.sqlite3
+*.db
+
+# Local secrets and credentials. Keep only the checked-in template.
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.secret
+
+# Python/build/editor cache
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+*.egg-info/
+build/
+dist/
+
+# Local model files
+*.gguf
+*.safetensors
+*.bin

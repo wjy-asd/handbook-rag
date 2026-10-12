@@ -5,6 +5,7 @@ from typing import Any, Callable, Dict, Iterable, List, Protocol
 import json
 import re
 import time
+import os
 
 import requests
 
@@ -36,9 +37,9 @@ class RerankerError(RuntimeError):
 class OllamaReranker:
     """Strict Ollama adapter; never converts a generation into a score silently."""
     def __init__(self, model_name: str = "sam860/qwen3-reranker:0.6b-Q8_0",
-                 base_url: str = "http://localhost:11434", timeout: float = 60.0):
+                 base_url: str = None, timeout: float = 60.0):
         self.model_name = model_name
-        self.base_url = base_url.rstrip("/")
+        self.base_url = (base_url or os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")).rstrip("/")
         self.timeout = timeout
         self.last_latency_seconds = None
 

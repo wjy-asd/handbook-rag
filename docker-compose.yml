@@ -2,7 +2,7 @@ services:
   rag-api:
     build: .
     ports:
-      - "8000:8000"
+      - "${RAG_HOST_PORT:-8000}:8000"
     environment:
       OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
       RAG_SERVICE_ROOT: /app/artifacts/service_v2

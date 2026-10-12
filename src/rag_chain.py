@@ -5,6 +5,7 @@ RAG主问答链路，检索上下文+调用LLM生成回答
 统一简洁高效提示词，无特殊符号
 """
 from typing import Dict, List
+import os
 import requests
 from src.vector_store import ChromaStore
 from src.embedding import OllamaEmbedding
@@ -15,14 +16,14 @@ class RAGChain:
                  collection_name: str = "student_handbook",
                  persist_directory: str = "./artifacts/vector_db",
                  llm_model: str = "qwen2.5:7b-instruct-q4_K_M",
-                 ollama_url: str = "http://localhost:11434"):
-        self.embed_model = OllamaEmbedding(model_name="bge-m3:latest")
+                 ollama_url: str = None):
+        self.ollama_url = (ollama_url or os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")).rstrip("/")
+        self.embed_model = OllamaEmbedding(model_name="bge-m3:latest", base_url=self.ollama_url)
         self.store = ChromaStore(
             collection_name=collection_name,
             persist_directory=persist_directory
         )
         self.llm_model = llm_model
-        self.ollama_url = ollama_url
 
     def query(self, question: str, top_k: int = 5) -> Dict:
         # 手动生成问题向量

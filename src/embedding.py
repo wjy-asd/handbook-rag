@@ -6,6 +6,7 @@ Embedding 模型封装
 """
 import time
 import math
+import os
 import requests
 from typing import List
 
@@ -17,11 +18,11 @@ class EmbeddingError(RuntimeError):
 class OllamaEmbedding:
     """Ollama embedding 客户端"""
 
-    def __init__(self, model_name: str = "bge-m3:latest", base_url: str = "http://localhost:11434",
+    def __init__(self, model_name: str = "bge-m3:latest", base_url: str = None,
                  max_retries: int = 2, sleep_sec: float = 0.3, max_text_len: int = 1800,
                  expected_dimension: int = None):
         self.model_name = model_name
-        self.base_url = base_url.rstrip('/')
+        self.base_url = (base_url or os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")).rstrip('/')
         self.max_retries = max_retries
         self.sleep_sec = sleep_sec
         self.max_text_len = max_text_len

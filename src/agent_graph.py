@@ -10,6 +10,7 @@ from langgraph.graph import StateGraph, END
 from langchain_ollama import ChatOllama
 import json
 import re
+import os
 from datetime import datetime
 
 from src.vector_store import ChromaStore
@@ -19,7 +20,7 @@ from src.citation import build_citations, validate_citations, validate_answer_ci
 # ========== 模型配置（和你本地ollama list保持一致） ==========
 MODEL_NAME = "qwen2.5:7b-instruct-q4_K_M"
 EMBED_MODEL = "bge-m3:latest"
-OLLAMA_BASE_URL = "http://localhost:11434"
+OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
 DEFAULT_MAX_RETRIEVAL_ATTEMPTS = 2
 
 NO_ANSWER_MESSAGE = "现有学生制度中暂无足够资料回答该问题。"
