@@ -189,7 +189,15 @@ def judge_enough(state: AgentState) -> AgentState:
 1. 只输出标准半角JSON，禁止任何额外文字
 2. 符号全部英文半角
 格式：{"enough":true/false,"new_query":"新检索词"}
-结合历史对话，判断下面文档内容是否足够回答用户当前问题，如果信息不足，优化检索关键词
+结合历史对话，判断下面文档内容是否足够回答用户当前问题，如果信息不足，优化检索关键词。
+判定标准：
+3. 只要任一候选文档直接包含问题所问的事实、规则、目的、条件、流程或数字，
+   即使问题表述较宽泛、候选中还有无关文档，也必须 enough=true。
+4. 同义表达和概括性提问应结合文档语义判断，不能因为问题没有逐字复述原文而拒答。
+5. 只有当前候选完全没有回答问题所需的事实，或必须依赖候选之外的信息时，才返回
+   enough=false；此时 new_query 必须是具体、可检索的新查询词。
+6. 例如用户问“考试主要想检查学生哪些方面？”，候选若写明“检查与评价学生对
+   教学内容的掌握程度以及应用与创新能力”，这属于直接语义支持，必须 enough=true。
 """
     msg = prompt + f"\n【历史对话】：{history_text}\n【用户当前问题】：{state['query']}\n【已有文档】：{chunk_text}"
     try:
@@ -223,7 +231,9 @@ def generate_reply(state: AgentState) -> AgentState:
             pages = metadata.get("pages")
             location = f"来源页集合={pages}" if pages else f"第{page_start}-{page_end}页"
             chunk_id = metadata.get("chunkId", item.get("chunkId", "未知"))
-            chunk_list.append(f"【chunkId={chunk_id}; {location}】{item['content']}")
+            # Keep the machine-selectable ID isolated from human-readable location
+            # text so small local models do not copy the page label into the ID.
+            chunk_list.append(f"【chunkId={chunk_id}】（{location}）{item['content']}")
         context = "\n".join(chunk_list)
         prompt = f"""
 结合历史对话回答用户问题，基于下面广州华商学院制度文档：

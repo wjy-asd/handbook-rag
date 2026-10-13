@@ -61,6 +61,11 @@ def resolve_citation_ids(citation_ids: Iterable[str], citations: Iterable[Dict[s
     resolved = []
     for raw in citation_ids:
         value = str(raw).strip().rstrip(" ;,，。")
+        # Some local models copy the old ``chunkId; location`` display label.
+        # Normalize only the unambiguous display suffix; validation still checks
+        # the resulting ID against the current context.
+        if ";" in value:
+            value = value.split(";", 1)[0].strip()
         if value in allowed:
             resolved.append(value)
             continue

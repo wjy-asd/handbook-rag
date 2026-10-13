@@ -67,6 +67,14 @@ class CitationTests(unittest.TestCase):
         self.assertTrue(valid)
         self.assertEqual(reason, "verified_provenance_only")
 
+    def test_model_copied_location_suffix_is_normalized_and_revalidated(self):
+        citations = build_citations([self.chunk])
+        resolved = resolve_citation_ids(["chunk-1; 来源页集合=[12]"], citations)
+        self.assertEqual(resolved, ["chunk-1"])
+        valid, reason = validate_answer_citations("答案文本", citations, resolved)
+        self.assertTrue(valid)
+        self.assertEqual(reason, "verified_provenance_only")
+
     def test_unique_long_model_id_suffix_is_resolved_to_canonical_id(self):
         citations = [{**build_citations([self.chunk])[0], "chunkId": "doc-1:12345678"}]
         self.assertEqual(resolve_citation_ids(["12345678"], citations), ["doc-1:12345678"])
