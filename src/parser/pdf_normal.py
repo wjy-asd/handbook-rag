@@ -8,12 +8,19 @@ PDF常规文本解析，自动区分文本页/OCR页
 import subprocess
 import json
 import os
+import sys
+from pathlib import Path
 from typing import List, Dict, Optional
 
 
 # ===================== 全局配置（后续建议迁移至config.yaml统一管理） =====================
-ENV_OCR_PYTHON = "python"
-OCR_SCRIPT_PATH = "src/parser/pdf_ocr.py"
+ENV_OCR_PYTHON = os.getenv(
+    "RAG_OCR_PYTHON",
+    "python"
+    if os.path.exists("python")
+    else sys.executable,
+)
+OCR_SCRIPT_PATH = os.getenv("RAG_OCR_SCRIPT", str(Path(__file__).with_name("pdf_ocr.py")))
 # ====================================================
 
 

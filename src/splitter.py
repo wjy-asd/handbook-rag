@@ -126,6 +126,11 @@ class HierarchicalTextSplitter:
             page_no = page_block.get("page")
             content = page_block.get("content", "") or ""
             parser_type = page_block.get("parserType", page_block.get("type", "unknown"))
+            # Parser adapters are external boundaries.  A malformed adapter
+            # must not make chunk finalisation fail with ``str.join`` type
+            # errors; retain a readable diagnostic value instead.
+            if not isinstance(parser_type, str):
+                parser_type = str(parser_type) if parser_type is not None else "unknown"
             for line in content.splitlines():
                 stripped = line.strip()
                 if not stripped:
@@ -170,7 +175,7 @@ class HierarchicalTextSplitter:
         result = []
         for parent in parents:
             parent_id = make_id("parent", parent["content"], parent["pageStart"], parent["pageEnd"])
-            parser_type = ",".join(parent["parserTypes"]) or "unknown"
+            parser_type = ",".join(str(item) for item in parent["parserTypes"]) or "unknown"
             metadata = {
                 "documentId": document_id,
                 "fileName": file_name,
@@ -201,7 +206,8 @@ class HierarchicalTextSplitter:
                 "metadata": metadata,
             })
             if len(parent["content"]) > self.max_chunk_size:
-                for child_content in self._split_into_children(parent, 0):
+                for child in self._split_into_children(parent, 0):
+                    child_content = child["content"]
                     child_id = make_id(
                         "child", child_content, parent["pageStart"], parent["pageEnd"], parent_id
                     )

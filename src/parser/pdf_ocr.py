@@ -53,7 +53,8 @@ def ocr_pdf_spec_pages(pdf_path: str, target_pages: list[int]) -> list[dict]:
                 "block_id": block_id,
                 "page": page_no,
                 "content": "",
-                "type": "ocr"
+                "type": "ocr",
+                "error": err_msg,
             })
             block_id += 1
         return blocks
@@ -78,13 +79,19 @@ def ocr_pdf_spec_pages(pdf_path: str, target_pages: list[int]) -> list[dict]:
             err_msg = f"第{page_no}页OCR失败 {str(e)}\n{traceback.format_exc()}"
             print(err_msg, file=sys.stderr, flush=True)
             page_text = ""  # 失败返回空文本
+            page_error = str(e)
+        else:
+            page_error = None
 
-        blocks.append({
+        block = {
             "block_id": block_id,
             "page": page_no,
             "content": page_text.strip(),
             "type": "ocr"
-        })
+        }
+        if page_error:
+            block["error"] = page_error
+        blocks.append(block)
         block_id += 1
     return blocks
 

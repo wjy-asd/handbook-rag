@@ -17,9 +17,10 @@ from pydantic import BaseModel, Field
 
 try:
     from fastapi import FastAPI, File, Header, HTTPException, UploadFile
+    from fastapi.responses import JSONResponse
     FASTAPI_AVAILABLE = True
 except ImportError:
-    FastAPI = File = Header = HTTPException = UploadFile = None
+    FastAPI = File = Header = HTTPException = UploadFile = JSONResponse = None
     FASTAPI_AVAILABLE = False
 
 
@@ -39,9 +40,6 @@ class RetrieveRequest(BaseModel):
 def create_app(manager: Optional[DocumentManager] = None):
     if not FASTAPI_AVAILABLE:
         raise RuntimeError("FastAPI extra 未安装，请安装 requirements 的 web 依赖")
-
-    class PageRequest(BaseModel):
-        pages: List[int] = Field(min_length=1, max_length=3)
 
     service = manager or DocumentManager(
         root=os.getenv("RAG_SERVICE_ROOT", "artifacts/service_v2"),
@@ -96,6 +94,24 @@ def create_app(manager: Optional[DocumentManager] = None):
     def documents():
         return {"documents": service.list_documents()}
 
+    @app.get("/api/imports")
+    def imports():
+        return {"imports": service.list_imports()}
+
+    @app.get("/api/imports/{job_id}")
+    def import_status(job_id: str):
+        job = service.get_import(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="import job not found")
+        return job
+
+    @app.post("/api/imports/{job_id}/retry")
+    def retry_import(job_id: str):
+        job = service.retry_import(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="import job not found")
+        return job
+
     @app.delete("/api/documents/{document_id}")
     def delete_document(document_id: str):
         if not service.delete_document(document_id):
@@ -112,19 +128,27 @@ def create_app(manager: Optional[DocumentManager] = None):
             requested_pages = [int(item) for item in pages.split(",") if item.strip()]
         except ValueError as exc:
             raise HTTPException(status_code=400, detail="pages 必须是逗号分隔的整数") from exc
-        if suffix == ".pdf" and not requested_pages:
-            raise HTTPException(status_code=400, detail="必须显式提供 pages")
         temp_path = None
-        max_bytes = int(os.getenv("RAG_MAX_UPLOAD_BYTES", str(50 * 1024 * 1024)))
+        max_bytes = int(os.getenv("RAG_MAX_UPLOAD_BYTES", "0"))
         total_bytes = 0
         try:
-            with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as handle:
+            if suffix == ".pdf" and not requested_pages:
+                temp_path = service.create_pdf_upload_path(file.filename)
+                handle = temp_path.open("wb")
+            else:
+                handle = tempfile.NamedTemporaryFile(suffix=suffix, delete=False)
                 temp_path = Path(handle.name)
+            with handle:
                 while chunk := await file.read(1024 * 1024):
                     total_bytes += len(chunk)
-                    if total_bytes > max_bytes:
+                    if max_bytes > 0 and total_bytes > max_bytes:
                         raise ValueError(f"文件超过大小限制: {max_bytes} bytes")
                     handle.write(chunk)
+            if suffix == ".pdf" and not requested_pages:
+                return JSONResponse(
+                    status_code=202,
+                    content=service.create_pdf_import(temp_path, file.filename),
+                )
             return service.index_document(temp_path, file.filename, requested_pages)
         except (ValueError, FileNotFoundError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc

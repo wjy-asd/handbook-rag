@@ -10,6 +10,7 @@ ragas>=0.1.8
 # === PDF & OCR ===
 pdfplumber>=0.10.3
 paddleocr>=2.7.3
+paddlepaddle>=3.0.0
 pdf2image>=1.16.3
 Pillow>=10.3.0
 

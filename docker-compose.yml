@@ -1,11 +1,15 @@
 services:
   rag-api:
     build: .
+    restart: unless-stopped
     ports:
       - "${RAG_HOST_PORT:-8000}:8000"
     environment:
       OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
       RAG_SERVICE_ROOT: /app/artifacts/service_v2
+      RAG_MAX_UPLOAD_BYTES: ${RAG_MAX_UPLOAD_BYTES:-0}
+      RAG_IMPORT_BATCH_PAGES: ${RAG_IMPORT_BATCH_PAGES:-10}
+      RAG_OCR_PYTHON: /usr/local/bin/python
     volumes:
       - rag_service_v2:/app/artifacts/service_v2
     healthcheck:
