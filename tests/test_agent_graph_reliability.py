@@ -218,6 +218,55 @@ class AgentGraphReliabilityTests(unittest.TestCase):
         self.assertEqual(state["answer_citation_ids"], ["chunk-test"])
         self.assertEqual(state["answer_citation_status"], "verified_provenance_only")
 
+    def test_missing_rule_condition_is_detected_without_selecting_a_branch(self):
+        chunks = [{"content": "A档银奖：700元；B档银奖：100元；C档银奖：20元。", "metadata": {}}]
+        result = agent_graph._missing_rule_condition("我获得银奖有多少钱？", [], chunks)
+        self.assertIsNotNone(result)
+        self.assertIn("国家级", result["clarification"])
+
+    def test_rule_condition_is_not_flagged_when_level_is_given(self):
+        chunks = [{"content": "A档银奖：700元；B档银奖：100元；C档银奖：20元。", "metadata": {}}]
+        self.assertIsNone(agent_graph._missing_rule_condition("我获得国家级银奖有多少钱？", [], chunks))
+
+    def test_team_reward_does_not_become_personal_amount(self):
+        chunks = [{"content": "示例活动团队奖励700元。", "metadata": {}}]
+        result = agent_graph._team_person_scope_ambiguity("是不是我一个人能拿700元？", chunks)
+        self.assertIsNotNone(result)
+
+    def test_generation_cannot_select_one_unresolved_rule_branch(self):
+        self.retriever = FakeRetriever(chunks=[{
+            "content": "A档银奖：700元；B档银奖：100元；C档银奖：20元。",
+            "metadata": {"documentId": "doc-test", "chunkId": "chunk-test", "fileName": "rules.txt",
+                          "source": "rules.txt", "pageStart": 313, "pageEnd": 313},
+        }])
+        agent_graph.chroma_client = self.retriever
+        agent_graph.llm = FakeLLM([
+            '{"need_retrieval":true,"rewrite_query":"银奖奖金"}',
+            '{"enough":true,"new_query":""}',
+            '{"answer":"根据示例规则可以获得700元。","citationRefs":["E1"]}',
+        ])
+
+        state = agent_graph.run_agent_state("我获得银奖有多少钱？", max_retrieval_attempts=1)
+
+        self.assertNotIn("70000元", state["final_answer"])
+        self.assertIn("多个适用条件", state["final_answer"])
+        self.assertEqual(state["answer_citation_status"], "verified_provenance_only")
+
+    def test_short_clarification_reply_is_attached_to_previous_question(self):
+        agent_graph.llm = FakeLLM([
+            '{"enough":true,"new_query":""}',
+            '{"answer":"省级银奖对应文档规定的金额。","citationRefs":["E1"]}',
+        ])
+
+        state = agent_graph.run_agent_state(
+            "省级",
+            [{"role": "user", "content": "我拿银奖有多少钱？"},
+             {"role": "assistant", "content": "请确认适用的条件或档次？"}],
+            max_retrieval_attempts=1,
+        )
+
+        self.assertIn("我拿银奖有多少钱", state["query"])
+
     def test_clarification_nonanswer_preserves_previous_information_need(self):
         agent_graph.llm = FakeLLM([
             '{"enough":true,"new_query":""}',

@@ -328,6 +328,53 @@ def _missing_scope_qualifier(query: str, chunks: List[dict]) -> bool:
     return any(qualifier in text and qualifier not in evidence for qualifier in qualifiers)
 
 
+def _missing_rule_condition(query: str, history: List[dict], chunks: List[dict]):
+    """Find generic multi-branch rules whose deciding condition is absent.
+
+    This is deliberately domain-neutral: it only uses branch labels present in
+    the retrieved evidence and never selects a value or maps a business term
+    to a known answer.
+    """
+    evidence = "\n".join(str(item.get("content") or "") for item in chunks)
+    asked = "\n".join(str(item.get("content") or "") for item in history or []) + "\n" + str(query or "")
+    result_words = ("多少", "多少钱", "金额", "奖金", "分数", "积分", "要求", "参数", "期限", "标准", "可以获得")
+    if not any(word in asked for word in result_words):
+        return None
+    branch_patterns = [
+        r"国家级", r"省级", r"校级", r"全国级", r"市级", r"县级",
+        r"本科", r"硕士", r"博士", r"初级", r"中级", r"高级",
+        r"版本\s*[0-9一二三四五六七八九.]+", r"第[一二三四五六七八九十]+种",
+        r"情形[一二三四五六七八九十]?", r"阶段[一二三四五六七八九十]?",
+    ]
+    labels = []
+    for pattern in branch_patterns:
+        labels.extend(re.findall(pattern, evidence))
+    labels = list(dict.fromkeys(labels))
+    if len(labels) < 2:
+        return None
+    present = [label for label in labels if label in asked]
+    if present:
+        return None
+    # The evidence may be OCR/table text where a row's label and value are
+    # separated or reordered.  Once a result-seeking query meets two or more
+    # mutually exclusive branch labels, prefer a safe clarification over
+    # selecting a value from a partially linearized table.
+    shown = "、".join(labels[:4])
+    return {
+        "clarification": f"请确认适用的条件或档次（例如{shown}）？",
+        "labels": labels,
+    }
+
+
+def _team_person_scope_ambiguity(query: str, chunks: List[dict]):
+    """Detect team-vs-person scope without deciding an individual allocation."""
+    evidence = "\n".join(str(item.get("content") or "") for item in chunks)
+    if "团队" in evidence and any(token in query for token in ("我一个人", "个人", "我能拿", "我能得")):
+        if any(token in evidence for token in ("奖励", "奖金", "金额")):
+            return "文档规定的是参赛团队的奖励标准，未提供团队内部个人分配依据；请确认需要查询团队标准，还是已有个人分配规则。"
+    return None
+
+
 def _safe_evidence_rewrite(candidate: Any, fallback: str) -> str:
     """Keep Judge rewrites short, query-like, and independent of model prose."""
     if not isinstance(candidate, str):
@@ -375,6 +422,27 @@ def judge_intent(state: AgentState) -> AgentState:
             )
             state["need_retrieval"] = True
             state["retrieve_query"] = previous_user
+            return state
+    # A clarification answer such as "省级" is not a new standalone query.
+    # Reattach it to the last user question only when the prior assistant turn
+    # visibly asked for a missing condition; this avoids guessing from generic
+    # short messages while preserving the existing bounded graph.
+    if state.get("chat_history") and len((state.get("query") or "").strip()) <= 20:
+        previous_assistant = next(
+            (item.get("content", "") for item in reversed(state["chat_history"])
+             if item.get("role") == "assistant" and item.get("content")),
+            "",
+        )
+        previous_user = next(
+            (item.get("content", "") for item in reversed(state["chat_history"])
+             if item.get("role") == "user" and item.get("content")),
+            "",
+        )
+        clarification_markers = ("请确认", "请问", "条件", "档次", "级别", "哪一种")
+        if previous_user and any(marker in previous_assistant for marker in clarification_markers):
+            state["query"] = f"{previous_user}\n用户补充条件：{state['query'].strip()}"
+            state["retrieve_query"] = state["query"]
+            state["need_retrieval"] = True
             return state
     # 优先拦截时间类问题，直接返回结果，不走检索
     if any(k in state["query"] for k in ["星期几", "几号", "今天日期", "现在几点"]):
@@ -567,6 +635,22 @@ def judge_enough(state: AgentState) -> AgentState:
             })
         state["subquestion_judgments"] = normalized
         state["info_enough"] = any(item["supported"] for item in normalized)
+
+    # A model may call evidence "enough" because the relevant table was
+    # retrieved, while omitting that the user has not supplied the condition
+    # selecting one row. Keep the table answerable, but force generation to
+    # list the supported branches and ask for the missing user fact.
+    branch_gap = _missing_rule_condition(
+        state.get("query", ""), state.get("chat_history") or [], state.get("context_chunks") or [])
+    team_gap = _team_person_scope_ambiguity(
+        state.get("query", ""), state.get("context_chunks") or [])
+    if not state.get("subquestion_judgments") and (branch_gap or team_gap):
+        state["info_enough"] = True
+        state["evidence_guard"] = "missing_rule_condition" if branch_gap else "team_person_scope"
+        if branch_gap:
+            state["rule_branch_labels"] = branch_gap.get("labels", [])
+        state["clarification_question"] = (branch_gap or {}).get("clarification") if branch_gap else team_gap
+        state["answer_status"] = "needs_clarification"
     # For a multi-part request, qualifier checks belong to each subquestion;
     # applying them to the whole request would incorrectly discard a valid
     # answer for the supported part.
@@ -611,9 +695,24 @@ def generate_reply(state: AgentState) -> AgentState:
     if "final_answer" in state and state["final_answer"]:
         return state
     history_text = "\n".join([f"{item['role']}:{item['content']}" for item in state["chat_history"]])
+    generation_rule_gap = None
     if state["need_retrieval"]:
+        generation_rule_gap = _missing_rule_condition(
+            state.get("query", ""), state.get("chat_history") or [], state.get("context_chunks") or [])
         if not state.get("evidence_ref_map"):
             state["evidence_ref_map"] = assign_evidence_refs(state.get("context_chunks") or [])
+        # Re-evaluate the generic rule-scope guard immediately before
+        # generation.  This is intentionally request-local and makes the
+        # safety decision independent of an earlier router/state merge.
+        if not state.get("evidence_guard"):
+            branch_gap = generation_rule_gap
+            team_gap = _team_person_scope_ambiguity(
+                state.get("query", ""), state.get("context_chunks") or [])
+            if branch_gap or team_gap:
+                state["evidence_guard"] = "missing_rule_condition" if branch_gap else "team_person_scope"
+                if branch_gap:
+                    state["rule_branch_labels"] = branch_gap.get("labels", [])
+                state["clarification_question"] = (branch_gap or {}).get("clarification") if branch_gap else team_gap
         chunk_list = []
         for item in state["context_chunks"]:
             metadata = item.get("metadata", {})
@@ -634,6 +733,19 @@ def generate_reply(state: AgentState) -> AgentState:
 {json.dumps(state['subquestion_judgments'], ensure_ascii=False)}
 对 supported=true 的部分回答；对 supported=false 的部分明确写“现有文档没有足够资料回答这一部分”，不能猜测、补全或用相似规则替代。每个已回答部分只引用真正支持它的 chunkId。
 """
+        condition_guidance = ""
+        if state.get("evidence_guard") == "missing_rule_condition":
+            condition_guidance = (
+                "当前证据包含多个适用条件，但用户尚未提供决定分支的事实。"
+                "请只根据原文列出各条件对应的结果，不要选择其中一个；最后询问用户能够提供的条件。"
+                + (state.get("clarification_question") or "")
+            )
+        elif state.get("evidence_guard") == "team_person_scope":
+            condition_guidance = (
+                "当前文档只明确了团队层面的奖励标准，不能推断个人实际分配。"
+                "请说明团队标准和文档未提供的个人分配依据。"
+                + (state.get("clarification_question") or "")
+            )
         prompt = f"""
 结合历史对话回答用户问题，基于下面用户选中的知识库文档：
 1. 只能使用提供的文档内容，无相关内容就回复【现有学生制度中暂无相关规定】，禁止编造
@@ -649,6 +761,7 @@ def generate_reply(state: AgentState) -> AgentState:
    五育分、学分、金额、比例、名次等不能互相改名或换算。若无法确认指标对应关系，
    只能说明差异和缺失条件，不能给出合并后的数字。
 {partial_guidance}
+{condition_guidance}
 历史对话：{history_text}
 用户问题：{state['query']}
 参考文档：{context}
@@ -668,6 +781,35 @@ def generate_reply(state: AgentState) -> AgentState:
         return state
     structured = _extract_structured_answer(raw_answer)
     citation_kind, citation_values = _structured_citation_values(structured)
+    # A model may still select one row from a multi-branch rule despite the
+    # constrained prompt.  Do not let a provenance-valid citation turn that
+    # into a false single-value answer.  Preserve only model-selected refs;
+    # never add a citation or infer a branch here.
+    if ((state.get("evidence_guard") == "missing_rule_condition" or generation_rule_gap)
+        and isinstance(structured, dict)
+        and isinstance(structured.get("answer"), str)):
+        if generation_rule_gap:
+            state["rule_branch_labels"] = generation_rule_gap.get("labels", [])
+        labels = [str(label) for label in state.get("rule_branch_labels", [])]
+        mentioned = sum(1 for label in labels if label and label in structured["answer"])
+        if len(labels) >= 2 and mentioned < 2:
+            structured = dict(structured)
+            structured["answer"] = (
+                "当前文档列出了多个适用条件，但当前问题没有提供足以确定具体档次的事实。"
+                + (state.get("clarification_question") or "请补充适用的条件或档次。")
+            )
+            raw_answer = json.dumps(structured, ensure_ascii=False)
+        elif len(labels) >= 2:
+            # Even if the model repeats several labels, it may still attach a
+            # number to only one row or mix labels from unrelated clauses.
+            # The safe contract for an unresolved branch is clarification;
+            # the model is not allowed to resolve the branch by itself.
+            structured = dict(structured)
+            structured["answer"] = (
+                "当前文档列出了多个适用条件，但当前问题没有提供足以确定具体档次的事实。"
+                + (state.get("clarification_question") or "请补充适用的条件或档次。")
+            )
+            raw_answer = json.dumps(structured, ensure_ascii=False)
     if citation_kind is None:
         # Bounded repair only asks the model to preserve the same answer and
         # choose IDs from the same context. It never invents or widens IDs.
