@@ -282,10 +282,12 @@ def _usable_clarification(question: str) -> bool:
     text = re.sub(r"\s+", "", (question or "").strip())
     if not text or len(text) > 120:
         return False
-    forbidden = ("标准是什么", "规定是什么", "答案是什么", "分值是多少", "加分标准", "具体规则")
+    forbidden = ("标准是什么", "规定是什么", "答案是什么", "分值是多少", "加分标准", "具体规则",
+                 "转换为JSON", "转换成JSON", "JSON格式", "附加信息", "重新描述问题",
+                 "是否需要了解", "需要了解", "请确认需要", "需要哪些", "哪些具体信息", "相关信息")
     if any(marker in text for marker in forbidden):
         return False
-    discriminators = ("请确认", "是否", "哪个", "哪一", "哪种", "是…还是", "是还是",
+    discriminators = ("请确认", "哪个", "哪一", "哪种", "是…还是", "是还是",
                       "提供证书", "提供日期", "说明版本", "具体阶段", "具体岗位")
     return any(marker in text for marker in discriminators)
 
@@ -316,7 +318,12 @@ def _strong_direct_evidence_match(query: str, chunks: List[dict]) -> bool:
     if any(qualifier in text and qualifier not in evidence for qualifier in scope_qualifiers):
         return False
     hits = [phrase for phrase in phrases if phrase and phrase in evidence]
-    return any(len(phrase) >= 3 for phrase in hits) and len(hits) >= 1
+    # At least one non-generic 3+ character anchor must be present.  Generic
+    # phrases such as “代表学校/参加竞赛/省级以上” cannot recover a query
+    # about a named event from a different rule category.
+    generic = {"代表学校", "参加竞赛", "参加比赛", "省级以上", "国家级以上", "可以得到", "可以加分"}
+    distinctive = [phrase for phrase in hits if len(phrase) >= 3 and phrase not in generic]
+    return bool(distinctive) and len(hits) >= 1
 
 
 def _missing_scope_qualifier(query: str, chunks: List[dict]) -> bool:
@@ -352,7 +359,21 @@ def _missing_rule_condition(query: str, history: List[dict], chunks: List[dict])
     labels = list(dict.fromkeys(labels))
     if len(labels) < 2:
         return None
-    present = [label for label in labels if label in asked]
+    # Do not confuse a competition stage phrase with an absent level.  These
+    # are generic Chinese document aliases, not business-specific answers:
+    # 省赛/国赛/校赛 state the stage corresponding to 省级/国家级/校级.
+    aliases = {
+        "国家级": ("国家级", "国赛", "全国赛", "国家赛"),
+        "省级": ("省级", "省赛", "省部级"),
+        "校级": ("校级", "校赛"),
+        "全国级": ("全国级", "全国赛", "国赛"),
+        "市级": ("市级", "市赛"),
+        "县级": ("县级", "县赛"),
+    }
+    present = [
+        label for label in labels
+        if any(alias in asked for alias in aliases.get(label, (label,)))
+    ]
     if present:
         return None
     # The evidence may be OCR/table text where a row's label and value are
@@ -392,6 +413,35 @@ def _split_subquestions(query: str) -> List[str]:
     """Split explicit multi-question input without trying to infer answers."""
     parts = [part.strip(" ，,\t\r\n") for part in re.split(r"[？?!！;；]", query or "")]
     return [part for part in parts if part]
+
+
+_GENERIC_METRIC_LABELS = (
+    "五育分", "成绩折算", "成绩换算", "学分", "奖金", "金额", "违约金",
+    "年薪", "月薪", "学费", "名额", "比例", "分数", "积分",
+)
+
+
+def _metric_mismatch(query: str, answer: str) -> bool:
+    """Detect a generated answer silently changing the requested metric."""
+    requested = [label for label in _GENERIC_METRIC_LABELS if label in (query or "")]
+    returned = [label for label in _GENERIC_METRIC_LABELS if label in (answer or "")]
+    if not requested or not returned:
+        return False
+    return any(label not in requested for label in returned)
+
+
+def _safe_metric_label_repair(query: str, answer: str, context: str) -> str:
+    """Repair one unambiguous metric-label slip, never the numeric value."""
+    requested = [label for label in _GENERIC_METRIC_LABELS if label in (query or "")]
+    returned = [label for label in _GENERIC_METRIC_LABELS if label in (answer or "")]
+    if len(requested) == 1 and requested[0] in (context or ""):
+        if requested[0] not in returned and len(returned) == 1:
+            return answer.replace(returned[0], requested[0])
+        for label in returned:
+            if label != requested[0]:
+                answer = answer.replace(label, "")
+        return answer
+    return answer
 
 
 def _extract_json_list(text: str):
@@ -442,6 +492,21 @@ def judge_intent(state: AgentState) -> AgentState:
         if previous_user and any(marker in previous_assistant for marker in clarification_markers):
             state["query"] = f"{previous_user}\n用户补充条件：{state['query'].strip()}"
             state["retrieve_query"] = state["query"]
+            state["need_retrieval"] = True
+            return state
+    # A contextual correction inherits the prior information need, so a
+    # short correction cannot drop the prior metric or rule family.
+    correction_markers = ("记错了", "更正", "其实是", "不是", "我的是", "我拿的是")
+    if state.get("chat_history") and any(marker in (state.get("query") or "") for marker in correction_markers):
+        previous_user = next(
+            (item.get("content", "") for item in reversed(state["chat_history"])
+             if item.get("role") == "user" and item.get("content")),
+            "",
+        )
+        if previous_user:
+            # Keep the current utterance intact for Judge/Generation while
+            # carrying the prior information need only into retrieval.
+            state["retrieve_query"] = f"{previous_user}\n用户更正条件：{state['query'].strip()}"
             state["need_retrieval"] = True
             return state
     # 优先拦截时间类问题，直接返回结果，不走检索
@@ -496,10 +561,19 @@ def retrieve_docs(state: AgentState) -> AgentState:
     state["retrieval_attempts"] = attempts + 1
     state["retrieval_retries"] = max(0, state["retrieval_attempts"] - 1)
     try:
-        text = state["retrieve_query"]
+        rewritten = str(state.get("retrieve_query") or "").strip()
+        original = str(state.get("query") or "").strip()
+        # Rewriting is an optimization, never a replacement for user
+        # constraints.  Retain both when they differ so qualifiers such as
+        # participant/award status, scope, or named objects cannot disappear.
+        text = rewritten if rewritten == original else f"{rewritten} {original}".strip()
         backend = state.get("retriever_backend") or retriever_backend
         if backend is not None:
-            chunks = backend.retrieve(text, top_k=4)
+            # Keep enough neighboring evidence for a named item plus its
+            # governing table/rule.  This is still bounded and request-local;
+            # it avoids letting a generic score table displace the document's
+            # category directory or participation clause.
+            chunks = backend.retrieve(text, top_k=10)
         else:
             if embedding_client is None:
                 embedding_client = OllamaEmbedding(model_name=EMBED_MODEL)
@@ -571,6 +645,15 @@ def judge_enough(state: AgentState) -> AgentState:
         except Exception:
             return _set_failure(state, "evidence_model_error", EVIDENCE_DECISION_FAILURE_MESSAGE)
     if not isinstance(res, dict) or not isinstance(res.get("enough"), bool):
+        # A malformed Judge response is a model-format failure, but a direct
+        # evidence match can still be recovered safely by the existing bounded
+        # route.  This never selects a value or creates a citation; generation
+        # must still cite the current context and the normal validator applies.
+        if _strong_direct_evidence_match(
+                state.get("query", ""), state.get("context_chunks") or []):
+            state["info_enough"] = True
+            state["evidence_guard"] = "direct_phrase_recovery"
+            return state
         return _set_failure(state, "evidence_decision_invalid", EVIDENCE_DECISION_FAILURE_MESSAGE)
     state["info_enough"] = res["enough"]
     clarification = res.get("clarification_question", "")
@@ -714,7 +797,46 @@ def generate_reply(state: AgentState) -> AgentState:
                     state["rule_branch_labels"] = branch_gap.get("labels", [])
                 state["clarification_question"] = (branch_gap or {}).get("clarification") if branch_gap else team_gap
         chunk_list = []
-        for item in state["context_chunks"]:
+        # Retrieval may keep a wider bounded candidate set for recall, while
+        # generation receives only the highest-ranked evidence.  An explicit
+        # non-award/participant qualifier gets a smaller window so nearby
+        # award-only clauses cannot displace the participation rule.
+        non_award_query = any(marker in str(state.get("query") or "")
+                              for marker in ("没有获奖", "未获奖", "未中奖", "没有得奖"))
+        generation_limit = 3 if non_award_query else 6
+        ranked_chunks = list(state["context_chunks"] or [])
+        if non_award_query:
+            participation_chunks = [
+                item for item in ranked_chunks
+                if "代表学校参加" in str(item.get("content") or "")
+                and "每次加" in str(item.get("content") or "")
+            ]
+            generation_chunks = participation_chunks[:generation_limit]
+            if not generation_chunks:
+                generation_chunks = ranked_chunks[:generation_limit]
+        else:
+            generation_chunks = ranked_chunks[:generation_limit]
+        # Add a small number of lower-ranked chunks containing a distinctive
+        # query anchor (for example a named item) so the governing directory
+        # is not displaced by a numerically similar rule from another section.
+        query_text = re.sub(r"[^\u4e00-\u9fffA-Za-z0-9]", "", str(state.get("query") or ""))
+        generic_anchors = {"代表学校", "参加竞赛", "参加比赛", "没有获奖", "未获奖", "可以得到", "可以加分", "五育分"}
+        anchors = [query_text[i:i + 3] for i in range(max(0, len(query_text) - 2))]
+        anchors = [anchor for anchor in dict.fromkeys(anchors) if anchor not in generic_anchors]
+        supplemental = []
+        for position, item in enumerate(ranked_chunks[generation_limit:], generation_limit):
+            content = str(item.get("content") or "")
+            score = sum(1 for anchor in anchors if anchor in content)
+            if score:
+                supplemental.append((score, -position, item))
+        for _score, _position, item in sorted(supplemental, reverse=True):
+            generation_chunks.append(item)
+            if len(generation_chunks) >= 6:
+                break
+        # The short-reference map must match exactly what the model can see;
+        # hidden candidates must never be selectable through the whitelist.
+        state["evidence_ref_map"] = assign_evidence_refs(generation_chunks)
+        for item in generation_chunks:
             metadata = item.get("metadata", {})
             page_start = metadata.get("pageStart", metadata.get("page", "未知"))
             page_end = metadata.get("pageEnd", page_start)
@@ -745,6 +867,11 @@ def generate_reply(state: AgentState) -> AgentState:
                 "当前文档只明确了团队层面的奖励标准，不能推断个人实际分配。"
                 "请说明团队标准和文档未提供的个人分配依据。"
                 + (state.get("clarification_question") or "")
+            )
+        if non_award_query:
+            condition_guidance += (
+                "用户明确询问未获奖但参加的情况。优先使用明确写出‘参加/代表学校参加’的参赛条款，"
+                "不要套用获奖档次、其他章节或相似数字；若条款适用范围仍不能确认，应明确说明。"
             )
         prompt = f"""
 结合历史对话回答用户问题，基于下面用户选中的知识库文档：
@@ -781,6 +908,64 @@ def generate_reply(state: AgentState) -> AgentState:
         return state
     structured = _extract_structured_answer(raw_answer)
     citation_kind, citation_values = _structured_citation_values(structured)
+    # Local models occasionally echo the evidence envelope instead of
+    # answering.  Treat that as a bounded generation-format failure and ask
+    # once for a concise answer using the same evidence; never extract an
+    # answer from the echoed text or add citations automatically.
+    if (isinstance(structured, dict) and isinstance(structured.get("answer"), str)
+            and any(marker in structured["answer"] for marker in ("evidenceRef=", "来源页集合=", "参考文档："))):
+        try:
+            repaired = generation_model.invoke(
+                prompt + "\n上一轮把证据原文回显为答案。请只输出简洁的最终结论 JSON，保留必要条件，并仅选择支持该结论的本轮 citationRefs。")
+            repaired_structured = _extract_structured_answer(_response_text(repaired).strip())
+            if isinstance(repaired_structured, dict):
+                structured = repaired_structured
+                raw_answer = _response_text(repaired).strip()
+                citation_kind, citation_values = _structured_citation_values(structured)
+        except Exception:
+            pass
+    if citation_kind == "refs" and not citation_values:
+        # One bounded citation-only repair covers a valid answer whose model
+        # omitted references.  The repair can select only request-local refs;
+        # the server still validates provenance afterwards.
+        try:
+            repaired = generation_model.invoke(
+                prompt + "\n答案可以保留，但必须从本轮 evidenceRef 白名单中选择至少一个直接支持答案的 citationRefs；不要添加解释。")
+            repaired_structured = _extract_structured_answer(_response_text(repaired).strip())
+            repaired_kind, repaired_values = _structured_citation_values(repaired_structured)
+            if repaired_kind is not None and repaired_values:
+                structured = repaired_structured
+                raw_answer = _response_text(repaired).strip()
+                citation_kind, citation_values = repaired_kind, repaired_values
+        except Exception:
+            pass
+    # Provenance-valid citations do not make a metric substitution safe. Give
+    # the model one bounded repair opportunity while keeping the same evidence
+    # whitelist and validator.
+    if (isinstance(structured, dict) and isinstance(structured.get("answer"), str)
+            and _metric_mismatch(
+                state.get("query", "") + "\n" + history_text, structured["answer"])):
+        try:
+            repaired = generation_model.invoke(
+                prompt + "\n上一轮把用户询问的指标名称替换成了另一种指标。请严格保留用户问题中的原指标名称；若证据无法确认对应关系，明确说明差异，不要换算。只输出 JSON。"
+            )
+            repaired_structured = _extract_structured_answer(_response_text(repaired).strip())
+            if isinstance(repaired_structured, dict):
+                structured = repaired_structured
+                raw_answer = _response_text(repaired).strip()
+                citation_kind, citation_values = _structured_citation_values(structured)
+        except Exception:
+            pass
+        if isinstance(structured, dict) and isinstance(structured.get("answer"), str):
+            context_text = "\n".join(str(item.get("content") or "") for item in state.get("context_chunks") or [])
+            repaired_answer = _safe_metric_label_repair(
+                state.get("query", "") + "\n" + history_text,
+                structured["answer"], context_text,
+            )
+            if repaired_answer != structured["answer"]:
+                structured = dict(structured)
+                structured["answer"] = repaired_answer
+                raw_answer = json.dumps(structured, ensure_ascii=False)
     # A model may still select one row from a multi-branch rule despite the
     # constrained prompt.  Do not let a provenance-valid citation turn that
     # into a false single-value answer.  Preserve only model-selected refs;
@@ -945,6 +1130,27 @@ def validate_answer_citation_records(state: AgentState) -> AgentState:
         state["answer_citation_ids"] = resolve_citation_ids(
             state["answer_citation_ids"], state.get("citations") or []
         )
+    # Provenance alone is not enough for a participant-without-award numeric
+    # claim.  The selected evidence must state the participation condition and
+    # its per-event score; otherwise a nearby award/organization rule could be
+    # presented as the user's personal score.
+    query = str(state.get("query") or "")
+    if any(marker in query for marker in ("没有获奖", "未获奖", "未中奖", "没有得奖")):
+        selected = set(state.get("answer_citation_ids") or [])
+        selected_chunks = [
+            item for item in state.get("context_chunks") or []
+            if str((item.get("metadata") or {}).get("chunkId")) in selected
+        ]
+        supported_scope = any(
+            "代表学校参加" in str(item.get("content") or "")
+            and "每次加" in str(item.get("content") or "")
+            for item in selected_chunks
+        )
+        if not supported_scope:
+            state["answer_citation_status"] = "answer_scope_unverified"
+            state["failure_reason"] = "answer_scope_unverified"
+            state["final_answer"] = "当前引用未能确认该数值适用于‘参赛但未获奖’的情况，暂不安全给出具体分值。"
+            return state
     _valid, reason = validate_answer_citations(
         state.get("final_answer", ""),
         state.get("citations") or [],

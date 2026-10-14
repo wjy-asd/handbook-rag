@@ -109,7 +109,11 @@ class AgentGraphReliabilityTests(unittest.TestCase):
 
         self.assertEqual(answer, "找到答案。[chunkId=chunk-test]")
         self.assertEqual(self.retriever.calls, 2)
-        self.assertEqual(self.embedding.queries, ["转专业", "转专业申请条件和流程"])
+        self.assertEqual(len(self.embedding.queries), 2)
+        self.assertIn("转专业", self.embedding.queries[0])
+        self.assertIn("可以换专业吗", self.embedding.queries[0])
+        self.assertIn("转专业申请条件和流程", self.embedding.queries[1])
+        self.assertIn("可以换专业吗", self.embedding.queries[1])
 
     def test_empty_rewrite_falls_back_to_original_query(self):
         llm = FakeLLM([
@@ -227,6 +231,30 @@ class AgentGraphReliabilityTests(unittest.TestCase):
     def test_rule_condition_is_not_flagged_when_level_is_given(self):
         chunks = [{"content": "A档银奖：700元；B档银奖：100元；C档银奖：20元。", "metadata": {}}]
         self.assertIsNone(agent_graph._missing_rule_condition("我获得国家级银奖有多少钱？", [], chunks))
+
+    def test_competition_stage_alias_satisfies_rule_level_condition(self):
+        chunks = [{"content": "A档银奖：700元；B档银奖：100元；C档银奖：20元。", "metadata": {}}]
+        self.assertIsNone(agent_graph._missing_rule_condition("我参加了省赛，奖金有多少钱？", [], chunks))
+
+    def test_invalid_judge_can_use_only_strong_direct_evidence_recovery(self):
+        self.retriever = FakeRetriever(chunks=[{
+            "content": "参加区域级示例活动者，每次记2个测试积分；获奖另按活动类别认定。",
+            "metadata": {"documentId": "doc-test", "chunkId": "chunk-test", "fileName": "rules.txt",
+                          "source": "rules.txt", "pageStart": 187, "pageEnd": 189},
+        }])
+        agent_graph.chroma_client = self.retriever
+        agent_graph.llm = FakeLLM([
+            '{"need_retrieval":true,"rewrite_query":"省赛参赛加分"}',
+            "不是JSON",
+            "仍然不是JSON",
+            '{"answer":"代表学校参加省级及以上竞赛，每次加2分；未获奖不影响这条参赛规定。","citationRefs":["E1"]}',
+        ])
+
+        state = agent_graph.run_agent_state(
+            "我代表学校参加了省赛，但是没有获奖，可以加多少分？", max_retrieval_attempts=1)
+
+        self.assertEqual(state["evidence_guard"], "direct_phrase_recovery")
+        self.assertEqual(state["answer_citation_status"], "verified_provenance_only")
 
     def test_team_reward_does_not_become_personal_amount(self):
         chunks = [{"content": "示例活动团队奖励700元。", "metadata": {}}]
@@ -538,6 +566,12 @@ class AgentGraphReliabilityTests(unittest.TestCase):
 
         self.assertEqual(state["failure_reason"], "evidence_insufficient")
         self.assertTrue(all(not item["supported"] for item in state["subquestion_judgments"]))
+
+    def test_metric_mismatch_is_detected_without_inferring_a_value(self):
+        self.assertTrue(agent_graph._metric_mismatch(
+            "A类活动三级及以上结果折算多少测试积分？", "可以获得8个测试积分。"))
+        self.assertFalse(agent_graph._metric_mismatch(
+            "A类活动三级及以上结果折算多少测试积分？", "示例结果折算为8个测试积分。"))
 
 
 if __name__ == "__main__":
