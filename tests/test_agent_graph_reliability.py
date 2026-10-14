@@ -94,7 +94,7 @@ class AgentGraphReliabilityTests(unittest.TestCase):
 
         self.assertEqual(answer, "满足相关规定。[chunkId=chunk-test]")
         self.assertEqual(self.retriever.calls, 1)
-        self.assertEqual(len(llm.calls), 3)
+        self.assertEqual(len(llm.calls), 4)
 
     def test_insufficient_evidence_retries_with_rewritten_query(self):
         llm = FakeLLM([
@@ -167,7 +167,7 @@ class AgentGraphReliabilityTests(unittest.TestCase):
 
         self.assertEqual(answer, agent_graph.EVIDENCE_DECISION_FAILURE_MESSAGE)
         self.assertEqual(self.retriever.calls, 1)
-        self.assertEqual(len(llm.calls), 2)
+        self.assertEqual(len(llm.calls), 3)
 
     def test_retriever_error_is_not_reported_as_knowledge_gap(self):
         retriever = FakeRetriever(error=RuntimeError("isolated retriever failure"))

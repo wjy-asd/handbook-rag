@@ -267,6 +267,14 @@ def judge_enough(state: AgentState) -> AgentState:
     except Exception:
         return _set_failure(state, "evidence_model_error", EVIDENCE_DECISION_FAILURE_MESSAGE)
     if not isinstance(res, dict) or not isinstance(res.get("enough"), bool):
+        # One bounded format-repair call addresses local-model JSON drift;
+        # it does not change the evidence or retrieval decision itself.
+        try:
+            repaired = llm.invoke(msg + "\n上一轮输出不是有效 JSON。请只返回格式为 {\"enough\":true/false,\"new_query\":\"...\"} 的 JSON，不要添加任何文字。")
+            res = extract_json(repaired.content.strip())
+        except Exception:
+            return _set_failure(state, "evidence_model_error", EVIDENCE_DECISION_FAILURE_MESSAGE)
+    if not isinstance(res, dict) or not isinstance(res.get("enough"), bool):
         return _set_failure(state, "evidence_decision_invalid", EVIDENCE_DECISION_FAILURE_MESSAGE)
     state["info_enough"] = res["enough"]
 
@@ -409,6 +417,19 @@ def generate_reply(state: AgentState) -> AgentState:
     resp = llm.invoke(prompt)
     raw_answer = resp.content.strip()
     structured = extract_json(raw_answer)
+    if not (isinstance(structured, dict) and isinstance(structured.get("answer"), str)
+            and isinstance(structured.get("citationChunkIds"), list)
+            and all(isinstance(item, str) for item in structured["citationChunkIds"])):
+        # Bounded repair only asks the model to preserve the same answer and
+        # choose IDs from the same context. It never invents or widens IDs.
+        try:
+            repaired = llm.invoke(prompt + f"\n上一轮输出不是有效结构化 JSON：{raw_answer[:1000]}\n请只输出合法 JSON，并仅使用上下文中的 citationChunkIds。")
+            repaired_structured = extract_json(repaired.content.strip())
+            if isinstance(repaired_structured, dict):
+                structured = repaired_structured
+                raw_answer = repaired.content.strip()
+        except Exception:
+            pass
     if isinstance(structured, dict) and isinstance(structured.get("answer"), str) \
             and isinstance(structured.get("citationChunkIds"), list) \
             and all(isinstance(item, str) for item in structured["citationChunkIds"]):
