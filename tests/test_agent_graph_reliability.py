@@ -139,6 +139,34 @@ class AgentGraphReliabilityTests(unittest.TestCase):
         self.assertEqual(value["answer"], "课程“计算机应用基础\"的成绩")
         self.assertEqual(value["citationChunkIds"], ["chunk-test"])
 
+    def test_evidence_decision_parser_extracts_bounded_fields_from_wrapped_json(self):
+        value = agent_graph._extract_evidence_decision(
+            '说明文字\n{"enough":true,"new_query":"竞赛类别"}\n结束'
+        )
+
+        self.assertEqual(value, {"enough": True, "new_query": "竞赛类别"})
+
+    def test_structured_answer_parser_accepts_prose_plus_explicit_citation_list(self):
+        value = agent_graph._extract_structured_answer(
+            '根据文档，具体类别仍需以目录认定为准。\n'
+            '```json\n{"citationChunkIds":["chunk-test"]}\n```'
+        )
+
+        self.assertEqual(value["answer"], "根据文档，具体类别仍需以目录认定为准。")
+        self.assertEqual(value["citationChunkIds"], ["chunk-test"])
+
+    def test_wrapped_evidence_judge_repair_keeps_graph_safe(self):
+        agent_graph.llm = FakeLLM([
+            '{"need_retrieval":true,"rewrite_query":"竞赛规则"}',
+            '候选内容相关，但请看下方决定：{"enough":true,"new_query":""}',
+            '{"answer":"文档写明相关规则。","citationChunkIds":["chunk-test"]}',
+        ])
+
+        state = agent_graph.run_agent_state("竞赛规则是什么？", max_retrieval_attempts=1)
+
+        self.assertTrue(state["info_enough"])
+        self.assertEqual(state["answer_citation_status"], "verified_provenance_only")
+
     def test_request_local_backend_does_not_use_shared_retriever(self):
         backend_a = FakeBackend("doc-a:chunk", "Alpha 规定为蓝色窗口。")
         backend_b = FakeBackend("doc-b:chunk", "Beta 规定为绿色窗口。")

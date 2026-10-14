@@ -119,11 +119,52 @@ def _extract_structured_answer(text: str):
     match = re.search(
         r'"answer"\s*:\s*"(?P<answer>.*?)"\s*,\s*"citationChunkIds"\s*:\s*\[(?P<ids>.*?)\]',
         text or "", re.S)
+    if match:
+        answer = match.group("answer").replace("\\n", "\n").replace("\\\"", '"')
+        ids = re.findall(r'"([^"\r\n]*)"', match.group("ids"))
+        return {"answer": answer, "citationChunkIds": ids}
+
+    # Some local models put the answer in prose and emit a second JSON object
+    # containing only citationChunkIds.  Keep the prose as-is, but accept IDs
+    # only from that explicit list; the normal provenance validator still
+    # checks every ID against the current context.
+    ids_match = re.search(
+        r'"citationChunkIds"\s*:\s*\[(?P<ids>.*?)\]', text or "", re.S)
+    if ids_match:
+        ids = re.findall(r'"([^"\r\n]*)"', ids_match.group("ids"))
+        prose = re.sub(r'```(?:json)?|```', "", (text or "")[:ids_match.start()])
+        prose = re.sub(r"[\r\n]\s*\{\s*$", "", prose)
+        prose = prose.lstrip("{ \t\r\n").strip()
+        if prose and ids:
+            return {"answer": prose, "citationChunkIds": ids}
+    return None
+
+
+def _extract_evidence_decision(text: str):
+    """Extract only the bounded Judge decision fields from model drift.
+
+    A Judge response may contain an explanation around its JSON.  We accept
+    only an explicit boolean ``enough`` and a string ``new_query``; this does
+    not decide evidence sufficiency itself and never changes the candidate
+    context or citation allow-list.
+    """
+    parsed = extract_json(text)
+    if isinstance(parsed, dict) and isinstance(parsed.get("enough"), bool):
+        new_query = parsed.get("new_query", "")
+        return parsed if isinstance(new_query, str) else None
+    match = re.search(r'"enough"\s*:\s*(true|false)', text or "", re.I)
     if not match:
         return None
-    answer = match.group("answer").replace("\\n", "\n").replace("\\\"", '"')
-    ids = re.findall(r'"([^"\r\n]*)"', match.group("ids"))
-    return {"answer": answer, "citationChunkIds": ids}
+    query_match = re.search(
+        r'"new_query"\s*:\s*"(?P<query>(?:\\.|[^"\\])*)"',
+        text or "", re.S)
+    new_query = ""
+    if query_match:
+        try:
+            new_query = json.loads('"' + query_match.group("query") + '"')
+        except Exception:
+            new_query = query_match.group("query")
+    return {"enough": match.group(1).lower() == "true", "new_query": new_query}
 
 
 def _max_attempts(state: AgentState) -> int:
@@ -298,13 +339,18 @@ def judge_enough(state: AgentState) -> AgentState:
    enough=false；此时 new_query 必须是具体、可检索的新查询词。
 6. 例如用户问“考试主要想检查学生哪些方面？”，候选若写明“检查与评价学生对
    教学内容的掌握程度以及应用与创新能力”，这属于直接语义支持，必须 enough=true。
-7. 只有标题、目录或章节名称是导航信息，不能单独支持具体事实、数字、日期、条件或流程；
-   需要继续使用同一父子结构中的正文证据，否则返回 enough=false。
+        7. 只有标题、目录或章节名称是导航信息，不能单独支持具体事实、数字、日期、条件或流程；
+           需要继续使用同一父子结构中的正文证据，否则返回 enough=false。
+8. “证据相关”不等于“证据适用”。回答前必须核对问题中的对象、竞赛/业务类别、
+   参赛还是获奖、等级、时间、身份和其他限定条件，是否都被同一条款或明确关联条款支持。
+   仅有相同的“省级/国家级/比赛”等词，或另一类别的规则，不足以判定 enough=true。
+   若文档只给出一般分类、但没有证明某个具体项目属于该分类，应返回 enough=false，
+   或在存在可回答部分时仅接受该部分，不得替用户完成类别归属。
 """
     msg = prompt + f"\n【历史对话】：{history_text}\n【用户当前问题】：{state['query']}\n【已有文档】：{chunk_text}"
     try:
         resp = llm.invoke(msg)
-        res = extract_json(resp.content.strip())
+        res = _extract_evidence_decision(resp.content.strip())
     except Exception:
         return _set_failure(state, "evidence_model_error", EVIDENCE_DECISION_FAILURE_MESSAGE)
     if not isinstance(res, dict) or not isinstance(res.get("enough"), bool):
@@ -312,7 +358,7 @@ def judge_enough(state: AgentState) -> AgentState:
         # it does not change the evidence or retrieval decision itself.
         try:
             repaired = llm.invoke(msg + "\n上一轮输出不是有效 JSON。请只返回格式为 {\"enough\":true/false,\"new_query\":\"...\"} 的 JSON，不要添加任何文字。")
-            res = extract_json(repaired.content.strip())
+            res = _extract_evidence_decision(repaired.content.strip())
         except Exception:
             return _set_failure(state, "evidence_model_error", EVIDENCE_DECISION_FAILURE_MESSAGE)
     if not isinstance(res, dict) or not isinstance(res.get("enough"), bool):
@@ -444,6 +490,9 @@ def generate_reply(state: AgentState) -> AgentState:
 3. citationChunkIds 只能选择参考文档中真实出现的 chunkId；无法支持时返回空数组和拒答 answer
 4. 不要自行填写文件名或页码，系统会根据 citationChunkIds 补全来源
 5. 语言简洁，承接上文语义
+6. 逐项核对问题对象、类别、参赛/获奖状态、级别、时间和身份等限定条件；
+   只有正文明确适用的规则才能回答。相似关键词或不同类别条款不能互相替代。
+7. 如果文档没有证明具体项目属于某个类别，必须明确说明无法确认适用条款，不能推断分数。
 {partial_guidance}
 历史对话：{history_text}
 用户问题：{state['query']}
