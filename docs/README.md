@@ -49,6 +49,12 @@ FastAPI 服务只使用 `artifacts/service_v2`，不会复用旧 `artifacts/vect
 所选 Ready 文档范围内工作，不会因未选择文档而静默检索全部知识库。浏览器入口为
 `/app/`，后端 Swagger 为 `/docs`。
 
+回答中的“相关原文”卡片只显示通过结构化 `citationChunkIds` 选出的支持来源，候选召回不会冒充答案依据。
+PDF 来源通过受控的 `document_id` 加物理页范围按需渲染原始页面：
+`GET /api/sources/{document_id}/pages/{page}`；文本类来源使用
+`GET /api/sources/{document_id}/text?chunk_id=...` 展示真实段落/行号/标题。页码是 PDF
+物理页，不等同于文档印刷页码；跨页 Chunk 可在预览中逐页切换。
+
 全文 PDF 导入接口：`POST /api/documents`（不带 `pages`）返回 `202` 和 `jobId`；
 使用 `GET /api/imports/{jobId}` 查询进度，失败任务可用
 `POST /api/imports/{jobId}/retry` 幂等重试。`RAG_MAX_UPLOAD_BYTES=0` 表示不设置

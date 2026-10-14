@@ -19,6 +19,16 @@
     <div id="messages" class="messages"></div>
     <form id="chat-form" class="composer"><textarea id="query" rows="2" placeholder="基于选中文档提问，Enter 发送，Shift+Enter 换行"></textarea><button type="submit">发送</button></form>
   </main>
+  <div id="source-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="source-title">
+    <div class="modal-card">
+      <div class="modal-head"><h2 id="source-title">原文来源</h2><button id="source-close" class="close">×</button></div>
+      <div id="source-meta" class="source-meta"></div>
+      <blockquote id="source-quote" class="source-quote"></blockquote>
+      <div class="preview-nav"><button id="source-prev">上一页</button><span id="source-page"></span><button id="source-next">下一页</button></div>
+      <img id="source-image" class="source-image" alt="上传文档原始页面" />
+      <pre id="source-text" class="source-text"></pre>
+    </div>
+  </div>
   <script src="/app/app.js"></script>
 </body>
 </html>

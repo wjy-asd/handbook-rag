@@ -190,6 +190,28 @@ class AgentGraphReliabilityTests(unittest.TestCase):
         self.assertEqual(state["answer_status"], "structured")
         self.assertEqual(state["answer_citation_status"], "verified_provenance_only")
 
+    def test_direct_retrieved_phrase_recovers_judge_false_negative(self):
+        self.retriever = FakeRetriever(chunks=[{
+            "content": "学校校庆日为12月26日。",
+            "metadata": {
+                "documentId": "doc-test", "chunkId": "chunk-test",
+                "fileName": "handbook.pdf", "source": "handbook.pdf",
+                "pageStart": 56, "pageEnd": 56,
+            },
+        }])
+        agent_graph.chroma_client = self.retriever
+        agent_graph.llm = FakeLLM([
+            '{"need_retrieval": true, "rewrite_query": "校庆日"}',
+            '{"enough": false, "new_query": "校庆日期"}',
+            '{"answer":"学校校庆日是12月26日", "citationChunkIds":["chunk-test"]}',
+        ])
+
+        state = agent_graph.run_agent_state("学校校庆日是哪一天？")
+
+        self.assertEqual(state["final_answer"], "学校校庆日是12月26日")
+        self.assertEqual(state["evidence_guard"], "direct_phrase_recovery")
+        self.assertEqual(self.retriever.calls, 1)
+
     def test_missing_citation_metadata_does_not_generate_traceability_claim(self):
         self.retriever = FakeRetriever(chunks=[{"content": "旧索引内容", "metadata": {"page": 1}}])
         agent_graph.chroma_client = self.retriever

@@ -23,6 +23,9 @@ class CitationTests(unittest.TestCase):
         self.assertTrue(valid)
         self.assertEqual(reason, "ok")
         self.assertEqual(citations[0]["pageStart"], 12)
+        self.assertEqual(citations[0]["documentName"], "handbook.pdf")
+        self.assertEqual(citations[0]["evidenceText"], "制度内容")
+        self.assertEqual(citations[0]["previewType"], "pdf_page")
 
     def test_missing_metadata_is_not_presented_as_valid_citation(self):
         chunk = {"content": "旧索引内容", "metadata": {"page": 12}}

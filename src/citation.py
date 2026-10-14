@@ -16,9 +16,27 @@ def build_citations(chunks: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
             continue
         citation = {field: metadata[field] for field in REQUIRED_CITATION_FIELDS}
         for field in ("pageStart", "pageEnd", "lineStart", "lineEnd", "headingPath",
-                      "pages", "paragraphIndex", "tableIndex", "rowCount", "blockType", "fileType"):
+                      "pages", "paragraphIndex", "tableIndex", "rowCount", "blockType", "fileType",
+                      "chapter", "article", "section", "heading", "style"):
             if metadata.get(field) not in (None, ""):
                 citation[field] = metadata[field]
+        citation["documentName"] = metadata.get("fileName") or metadata.get("source")
+        citation["sectionTitle"] = metadata.get("section") or metadata.get("heading") or ""
+        citation["chapterNumber"] = metadata.get("chapter") or ""
+        citation["articleNumber"] = metadata.get("article") or ""
+        content = str(chunk.get("content") or "").strip()
+        citation["evidenceText"] = content[:1200]
+        citation["exactQuote"] = citation["evidenceText"]
+        file_type = str(metadata.get("fileType") or "pdf").lower()
+        citation["previewType"] = "pdf_page" if file_type == "pdf" else "text"
+        citation["sourceLocator"] = {
+            "documentId": metadata["documentId"],
+            "chunkId": metadata["chunkId"],
+            "pageStart": metadata.get("pageStart"),
+            "pageEnd": metadata.get("pageEnd"),
+            "lineStart": metadata.get("lineStart"),
+            "lineEnd": metadata.get("lineEnd"),
+        }
         citations.append(citation)
     return citations
 

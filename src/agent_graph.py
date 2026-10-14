@@ -60,6 +60,7 @@ class AgentState(TypedDict):
     answer_citation_status: Optional[str]
     answer_citation_ids: Optional[List[str]]
     answer_status: Optional[str]
+    evidence_guard: Optional[str]
 
 
 def get_weekday() -> str:
@@ -102,6 +103,26 @@ def _safe_non_retrieval_query(query: str) -> bool:
     if any(token in text for token in ["星期几", "几号", "今天日期", "现在几点"]):
         return True
     return text in {"你好", "您好", "嗨", "hello", "hi", "谢谢", "谢谢你", "再见"}
+
+
+def _strong_direct_evidence_match(query: str, chunks: List[dict]) -> bool:
+    """Bounded false-negative guard for an evidence judge.
+
+    This is not a free-form answer bypass: it only repairs a judge decision
+    when the current query has a meaningful 2-4 character Chinese phrase that
+    appears verbatim in the retrieved evidence.  Generation and citation
+    validation still run afterwards.
+    """
+    text = re.sub(r"[^\u4e00-\u9fffA-Za-z0-9]", "", query or "")
+    if len(text) < 2:
+        return False
+    phrases = {text[i:i + size] for size in (2, 3, 4)
+               for i in range(max(0, len(text) - size + 1))}
+    stop_phrases = {"怎么", "如何", "哪一", "哪些", "多少", "是否", "可以", "应该", "时间", "问题"}
+    phrases -= stop_phrases
+    evidence = "\n".join(str(item.get("content") or "") for item in chunks)
+    hits = [phrase for phrase in phrases if phrase and phrase in evidence]
+    return any(len(phrase) >= 3 for phrase in hits) and len(hits) >= 1
 
 
 def judge_intent(state: AgentState) -> AgentState:
@@ -208,6 +229,12 @@ def judge_enough(state: AgentState) -> AgentState:
     if not isinstance(res, dict) or not isinstance(res.get("enough"), bool):
         return _set_failure(state, "evidence_decision_invalid", EVIDENCE_DECISION_FAILURE_MESSAGE)
     state["info_enough"] = res["enough"]
+    if not state["info_enough"] and _strong_direct_evidence_match(
+            state.get("query", ""), state.get("context_chunks") or []):
+        # Keep the judge in the graph, but recover a clear false negative only
+        # when retrieved evidence contains a direct query phrase.
+        state["info_enough"] = True
+        state["evidence_guard"] = "direct_phrase_recovery"
     if not state["info_enough"]:
         new_query = res.get("new_query")
         if not isinstance(new_query, str) or not new_query.strip():
@@ -396,6 +423,7 @@ def run_agent_state(
         "answer_citation_status": None,
         "answer_citation_ids": None,
         "answer_status": None,
+        "evidence_guard": None,
     }
     return agent_app.invoke(init_state)
 
