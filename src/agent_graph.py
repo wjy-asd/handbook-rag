@@ -121,8 +121,24 @@ def _strong_direct_evidence_match(query: str, chunks: List[dict]) -> bool:
     stop_phrases = {"怎么", "如何", "哪一", "哪些", "多少", "是否", "可以", "应该", "时间", "问题"}
     phrases -= stop_phrases
     evidence = "\n".join(str(item.get("content") or "") for item in chunks)
+    # Topic overlap is not enough for questions containing a personal,
+    # current-time, roster, or quota qualifier.  Those qualifiers must also be
+    # present in the retrieved evidence before a Judge false negative can be
+    # recovered; otherwise generic rules such as grading policy could be
+    # mistaken for an individual's grades.
+    scope_qualifiers = ("我", "个人", "这学期", "今天", "明天", "本周", "下周", "今年", "名额", "名单")
+    if any(qualifier in text and qualifier not in evidence for qualifier in scope_qualifiers):
+        return False
     hits = [phrase for phrase in phrases if phrase and phrase in evidence]
     return any(len(phrase) >= 3 for phrase in hits) and len(hits) >= 1
+
+
+def _missing_scope_qualifier(query: str, chunks: List[dict]) -> bool:
+    """Detect current/personal/quota qualifiers absent from retrieved evidence."""
+    text = re.sub(r"[^\u4e00-\u9fffA-Za-z0-9]", "", query or "")
+    evidence = "\n".join(str(item.get("content") or "") for item in chunks)
+    qualifiers = ("我", "个人", "这学期", "今天", "明天", "本周", "下周", "今年", "名额", "名单")
+    return any(qualifier in text and qualifier not in evidence for qualifier in qualifiers)
 
 
 def judge_intent(state: AgentState) -> AgentState:
@@ -229,6 +245,13 @@ def judge_enough(state: AgentState) -> AgentState:
     if not isinstance(res, dict) or not isinstance(res.get("enough"), bool):
         return _set_failure(state, "evidence_decision_invalid", EVIDENCE_DECISION_FAILURE_MESSAGE)
     state["info_enough"] = res["enough"]
+    scope_guard = state["info_enough"] and _missing_scope_qualifier(
+            state.get("query", ""), state.get("context_chunks") or [])
+    if scope_guard:
+        # General policy text cannot establish a current schedule, personal
+        # record, roster, or quota fact when the corresponding qualifier is
+        # absent from evidence.
+        state["info_enough"] = False
     if not state["info_enough"] and _strong_direct_evidence_match(
             state.get("query", ""), state.get("context_chunks") or []):
         # Keep the judge in the graph, but recover a clear false negative only
@@ -237,9 +260,16 @@ def judge_enough(state: AgentState) -> AgentState:
         state["evidence_guard"] = "direct_phrase_recovery"
     if not state["info_enough"]:
         new_query = res.get("new_query")
+        if scope_guard and (not isinstance(new_query, str) or not new_query.strip()):
+            new_query = state.get("query", "")
         if not isinstance(new_query, str) or not new_query.strip():
             return _set_failure(state, "evidence_decision_invalid", EVIDENCE_DECISION_FAILURE_MESSAGE)
         state["retrieve_query"] = new_query
+        if state.get("retrieval_attempts", 0) >= _max_attempts(state):
+            # Persist the terminal reason on the node state.  Mutating state
+            # only inside a conditional router is not reliable with all
+            # LangGraph state implementations.
+            state["failure_reason"] = "evidence_insufficient"
     return state
 
 

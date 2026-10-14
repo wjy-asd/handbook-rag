@@ -54,15 +54,18 @@ class AgentGraphReliabilityTests(unittest.TestCase):
         self.old_llm = agent_graph.llm
         self.old_embedding = agent_graph.embedding_client
         self.old_retriever = agent_graph.chroma_client
+        self.old_backend = agent_graph.retriever_backend
         self.embedding = FakeEmbedding()
         self.retriever = FakeRetriever()
         agent_graph.embedding_client = self.embedding
         agent_graph.chroma_client = self.retriever
+        agent_graph.retriever_backend = None
 
     def tearDown(self):
         agent_graph.llm = self.old_llm
         agent_graph.embedding_client = self.old_embedding
         agent_graph.chroma_client = self.old_retriever
+        agent_graph.retriever_backend = self.old_backend
 
     def test_evidence_enough_generates_after_one_retrieval(self):
         llm = FakeLLM([
@@ -211,6 +214,48 @@ class AgentGraphReliabilityTests(unittest.TestCase):
         self.assertEqual(state["final_answer"], "学校校庆日是12月26日")
         self.assertEqual(state["evidence_guard"], "direct_phrase_recovery")
         self.assertEqual(self.retriever.calls, 1)
+
+    def test_direct_phrase_guard_does_not_promote_generic_rule_to_personal_fact(self):
+        self.retriever = FakeRetriever(chunks=[{
+            "content": "课程成绩由平时成绩和期末考核成绩组成。",
+            "metadata": {
+                "documentId": "doc-test", "chunkId": "chunk-test",
+                "fileName": "handbook.pdf", "source": "handbook.pdf",
+                "pageStart": 10, "pageEnd": 10,
+            },
+        }])
+        agent_graph.chroma_client = self.retriever
+        agent_graph.llm = FakeLLM([
+            '{"need_retrieval": true, "rewrite_query": "个人成绩"}',
+            '{"enough": false, "new_query": "个人成绩查询"}',
+        ])
+
+        state = agent_graph.run_agent_state("我这学期的各科成绩分别是多少？", max_retrieval_attempts=1)
+
+        self.assertEqual(state["final_answer"], agent_graph.NO_ANSWER_MESSAGE)
+        self.assertIsNone(state["evidence_guard"])
+        self.assertEqual(state["failure_reason"], "evidence_insufficient")
+
+    def test_current_scope_without_current_evidence_cannot_generate(self):
+        self.retriever = FakeRetriever(chunks=[{
+            "content": "宿舍大门06:30开门，23:30关门。",
+            "metadata": {
+                "documentId": "doc-test", "chunkId": "chunk-test",
+                "fileName": "handbook.pdf", "source": "handbook.pdf",
+                "pageStart": 282, "pageEnd": 282,
+            },
+        }])
+        agent_graph.chroma_client = self.retriever
+        agent_graph.llm = FakeLLM([
+            '{"need_retrieval": true, "rewrite_query": "明天宿舍安排"}',
+            '{"enough": true, "new_query": "明天宿舍安排"}',
+        ])
+
+        state = agent_graph.run_agent_state("明天宿舍是否会提前关闭？", max_retrieval_attempts=1)
+
+        self.assertEqual(state["final_answer"], agent_graph.NO_ANSWER_MESSAGE)
+        self.assertEqual(state["failure_reason"], "evidence_insufficient")
+        self.assertEqual(len(agent_graph.llm.calls), 2)
 
     def test_missing_citation_metadata_does_not_generate_traceability_claim(self):
         self.retriever = FakeRetriever(chunks=[{"content": "旧索引内容", "metadata": {"page": 1}}])
