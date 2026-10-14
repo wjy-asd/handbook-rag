@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Local RAG Workspace</title>
+  <link rel="stylesheet" href="/app/style.css" />
+</head>
+<body>
+  <aside class="sidebar">
+    <button id="new-chat" class="new-chat">＋ 新建对话</button>
+    <section><h3>知识库文档</h3><div id="documents" class="documents"></div></section>
+    <section><h3>历史对话</h3><div id="conversations" class="conversations"></div></section>
+    <div class="sidebar-foot">本地 RAG · Hybrid Retrieval</div>
+  </aside>
+  <main class="main">
+    <header><div><h1>Local RAG Workspace</h1><p id="scope">请选择至少一份 Ready 文档</p></div><label class="upload">上传文档<input id="file-input" type="file" accept=".pdf,.docx,.txt,.md,.markdown" /></label></header>
+    <div id="upload-status" class="notice"></div>
+    <div id="messages" class="messages"></div>
+    <form id="chat-form" class="composer"><textarea id="query" rows="2" placeholder="基于选中文档提问，Enter 发送，Shift+Enter 换行"></textarea><button type="submit">发送</button></form>
+  </main>
+  <script src="/app/app.js"></script>
+</body>
+</html>

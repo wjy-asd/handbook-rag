@@ -115,7 +115,7 @@ def judge_intent(state: AgentState) -> AgentState:
         return state
 
     prompt = """
-你是意图判断专家，知识库内容是【广州华商学院学生手册、各类学生管理制度】（奖学金、测评、处分、资助、学籍、考勤、竞赛等）
+你是意图判断专家。当前知识库由用户选择的文档组成，不能假设文档属于任何特定学校、行业或主题。
 严格硬性要求：
 1. 只输出标准半角JSON，**绝对不能加任何解释、前言、换行**
 2. 冒号、引号全部使用英文半角
@@ -236,7 +236,7 @@ def generate_reply(state: AgentState) -> AgentState:
             chunk_list.append(f"【chunkId={chunk_id}】（{location}）{item['content']}")
         context = "\n".join(chunk_list)
         prompt = f"""
-结合历史对话回答用户问题，基于下面广州华商学院制度文档：
+结合历史对话回答用户问题，基于下面用户选中的知识库文档：
 1. 只能使用提供的文档内容，无相关内容就回复【现有学生制度中暂无相关规定】，禁止编造
  2. 只输出标准 JSON：{{"answer":"回答", "citationChunkIds":["上下文中的chunkId"]}}
 3. citationChunkIds 只能选择参考文档中真实出现的 chunkId；无法支持时返回空数组和拒答 answer

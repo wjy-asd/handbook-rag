@@ -23,6 +23,8 @@ PDF / scanned PDF -> page parser + OCR -> page-aware chunks
 - `src/multiformat_ingestion.py`：PDF 之外的 DOCX/TXT/Markdown 结构化解析；DOCX
   按正文顺序保留标题和表格，不虚构页码。
 - `src/api.py`：可选 FastAPI HTTP adapter。
+- `frontend/`：由 FastAPI 提供的本地多文档 RAG 聊天工作区（`/app/`），支持文档选择、
+  上传、会话历史、连续追问和来源证据展示。
 
 ## 本地运行
 
@@ -43,6 +45,9 @@ uvicorn src.api:app --host 0.0.0.0 --port 8000
 ```
 
 FastAPI 服务只使用 `artifacts/service_v2`，不会复用旧 `artifacts/vector_db`。
+聊天和检索请求必须显式传入 `document_ids`；Vector、BM25、RRF 和 LangGraph 只在
+所选 Ready 文档范围内工作，不会因未选择文档而静默检索全部知识库。浏览器入口为
+`/app/`，后端 Swagger 为 `/docs`。
 
 全文 PDF 导入接口：`POST /api/documents`（不带 `pages`）返回 `202` 和 `jobId`；
 使用 `GET /api/imports/{jobId}` 查询进度，失败任务可用

@@ -16,9 +16,16 @@ class V2VectorRetriever:
         self.store = store
         self.embedder = embedder
 
-    def retrieve(self, query: str, top_k: int = 5):
+    def retrieve(self, query: str, top_k: int = 5, document_ids=None):
         vector = self.embedder.embed_query(query)
-        results = self.store.query_results(vector, top_k=top_k)
+        where = None
+        if document_ids:
+            ids = list(dict.fromkeys(document_ids))
+            where = {"documentId": ids[0]} if len(ids) == 1 else {"documentId": {"$in": ids}}
+        if where is None:
+            results = self.store.query_results(vector, top_k=top_k)
+        else:
+            results = self.store.query_results(vector, top_k=top_k, where=where)
         # Chroma distance is a ranking signal, not a probability.  Preserve
         # the raw distance and expose its negation only as a sortable score.
         for item in results:

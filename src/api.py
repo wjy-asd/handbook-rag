@@ -6,6 +6,7 @@ the existing OCR/Chroma environment when the web extra is not installed.
 from __future__ import annotations
 
 import os
+import json
 import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -17,10 +18,11 @@ from pydantic import BaseModel, Field
 
 try:
     from fastapi import FastAPI, File, Header, HTTPException, UploadFile
+    from fastapi.staticfiles import StaticFiles
     from fastapi.responses import JSONResponse
     FASTAPI_AVAILABLE = True
 except ImportError:
-    FastAPI = File = Header = HTTPException = UploadFile = JSONResponse = None
+    FastAPI = File = Header = HTTPException = UploadFile = JSONResponse = StaticFiles = None
     FASTAPI_AVAILABLE = False
 
 
@@ -29,12 +31,15 @@ class ChatRequest(BaseModel):
     chat_history: List[Dict[str, Any]] = Field(default_factory=list)
     max_retrieval_attempts: int = Field(default=2, ge=1, le=5)
     strategy: str = Field(default="vector_only")
+    document_ids: List[str] = Field(default_factory=list)
+    session_id: Optional[str] = None
 
 
 class RetrieveRequest(BaseModel):
     query: str = Field(min_length=1, max_length=4000)
     top_k: int = Field(default=5, ge=1, le=20)
     strategy: str = Field(default="vector_only")
+    document_ids: List[str] = Field(default_factory=list)
 
 
 def create_app(manager: Optional[DocumentManager] = None):
@@ -46,6 +51,20 @@ def create_app(manager: Optional[DocumentManager] = None):
         max_pages=int(os.getenv("RAG_MAX_PAGES_PER_UPLOAD", "3")),
     )
     app = FastAPI(title="Student Handbook RAG", version="0.1.0")
+    sessions_path = service.root / "conversations.json"
+
+    def load_sessions():
+        if not sessions_path.exists():
+            return {}
+        try:
+            return json.loads(sessions_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return {}
+
+    def save_sessions(value):
+        temporary = sessions_path.with_suffix(".tmp")
+        temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
+        temporary.replace(sessions_path)
 
     @app.get("/health")
     def health():
@@ -60,13 +79,25 @@ def create_app(manager: Optional[DocumentManager] = None):
 
     @app.post("/api/chat")
     def chat(request: ChatRequest, x_request_id: Optional[str] = Header(default=None)):
+        if not request.document_ids:
+            raise HTTPException(status_code=400, detail="请先选择至少一个 Ready 文档")
         try:
-            configure_retriever(service.retriever(request.strategy))
+            configure_retriever(service.retriever(request.strategy, request.document_ids or None))
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        state = run_agent_state(request.query, request.chat_history, request.max_retrieval_attempts)
+        sessions = load_sessions()
+        session_id = request.session_id or str(uuid4())
+        history = request.chat_history or sessions.get(session_id, {}).get("messages", [])
+        state = run_agent_state(request.query, history, request.max_retrieval_attempts)
+        messages = history + [
+            {"role": "user", "content": request.query},
+            {"role": "assistant", "content": state["final_answer"], "citations": state.get("citations", [])},
+        ]
+        sessions[session_id] = {"sessionId": session_id, "documentIds": request.document_ids, "messages": messages}
+        save_sessions(sessions)
         return {
             "requestId": x_request_id or str(uuid4()),
+            "sessionId": session_id,
             "answer": state["final_answer"],
             "structuredAnswer": {
                 "answer": state["final_answer"],
@@ -75,7 +106,7 @@ def create_app(manager: Optional[DocumentManager] = None):
                 "candidateSources": state.get("citations") or [],
                 "failureReason": state.get("failure_reason"),
             },
-            "chatHistory": state["chat_history"],
+            "chatHistory": messages,
             "citations": state.get("citations", []),
             "citationStatus": state.get("citation_status"),
             "answerCitationStatus": state.get("answer_citation_status"),
@@ -84,8 +115,10 @@ def create_app(manager: Optional[DocumentManager] = None):
 
     @app.post("/api/retrieve")
     def retrieve(request: RetrieveRequest):
+        if not request.document_ids:
+            raise HTTPException(status_code=400, detail="请先选择至少一个 Ready 文档")
         try:
-            backend = service.retriever(request.strategy)
+            backend = service.retriever(request.strategy, request.document_ids or None)
             return {"results": backend.retrieve(request.query, request.top_k), "strategy": request.strategy}
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -93,6 +126,26 @@ def create_app(manager: Optional[DocumentManager] = None):
     @app.get("/api/documents")
     def documents():
         return {"documents": service.list_documents()}
+
+    @app.get("/api/conversations")
+    def conversations():
+        return {"conversations": list(load_sessions().values())}
+
+    @app.post("/api/conversations")
+    def create_conversation(payload: Dict[str, Any] = None):
+        value = payload or {}
+        session_id = str(uuid4())
+        sessions = load_sessions()
+        sessions[session_id] = {"sessionId": session_id, "title": value.get("title", "新建对话"), "documentIds": value.get("documentIds", []), "messages": []}
+        save_sessions(sessions)
+        return sessions[session_id]
+
+    @app.get("/api/conversations/{session_id}")
+    def conversation(session_id: str):
+        value = load_sessions().get(session_id)
+        if value is None:
+            raise HTTPException(status_code=404, detail="conversation not found")
+        return value
 
     @app.get("/api/imports")
     def imports():
@@ -162,6 +215,9 @@ def create_app(manager: Optional[DocumentManager] = None):
         cases = validate_cases(payload.get("cases", []))
         return evaluate_retrieval(cases, payload.get("results", {}))
 
+    frontend_dir = Path(__file__).resolve().parents[1] / "frontend"
+    if frontend_dir.exists():
+        app.mount("/app", StaticFiles(directory=str(frontend_dir), html=True), name="frontend")
     return app
 
 

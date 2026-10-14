@@ -359,13 +359,22 @@ class DocumentManager:
     def vector_retriever(self):
         return V2VectorRetriever(self.store, self.embedder)
 
-    def retriever(self, mode: str = "vector_only"):
+    def retriever(self, mode: str = "vector_only", document_ids: Optional[List[str]] = None):
+        available = set(self.registry)
+        selected = available if document_ids is None else set(document_ids)
+        unknown = selected - available
+        if unknown:
+            raise ValueError(f"未知文档: {sorted(unknown)}")
+        if not selected:
+            raise ValueError("至少选择一个已 Ready 文档")
         vector = self.vector_retriever()
         chunks = []
         for record in self.registry.values():
+            if record["documentId"] not in selected:
+                continue
             chunk_file = self.root / f"{record['documentId']}.chunks.json"
             if chunk_file.exists():
                 chunks.extend(json.loads(chunk_file.read_text(encoding="utf-8")))
         bm25 = BM25Retriever(chunks)
-        hybrid = HybridRetriever(bm25, lambda query, top_k: vector.retrieve(query, top_k))
-        return RetrieverRouter(vector.retrieve, hybrid.retrieve, mode=mode)
+        hybrid = HybridRetriever(bm25, lambda query, top_k: vector.retrieve(query, top_k, selected))
+        return RetrieverRouter(lambda query, top_k: vector.retrieve(query, top_k, selected), hybrid.retrieve, mode=mode)
