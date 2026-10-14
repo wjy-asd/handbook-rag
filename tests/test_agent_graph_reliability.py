@@ -188,6 +188,10 @@ class AgentGraphReliabilityTests(unittest.TestCase):
         self.assertEqual(state["failure_reason"], "needs_clarification")
         self.assertEqual(state["final_answer"], "请确认是省赛还是全国总决赛？")
 
+    def test_clarification_cannot_ask_user_for_the_document_rule(self):
+        self.assertFalse(agent_graph._usable_clarification("请问五育分的具体加分标准是什么？"))
+        self.assertTrue(agent_graph._usable_clarification("请确认是省赛还是全国总决赛？"))
+
     def test_category_question_does_not_require_unasked_award_conditions(self):
         agent_graph.llm = FakeLLM([
             '{"need_retrieval":true,"rewrite_query":"竞赛类别"}',

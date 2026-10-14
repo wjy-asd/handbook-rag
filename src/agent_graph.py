@@ -202,6 +202,19 @@ def _is_clarification_nonanswer(query: str) -> bool:
     return text in {"不知道", "不清楚", "不确定", "不知道具体级别", "不清楚具体级别"}
 
 
+def _usable_clarification(question: str) -> bool:
+    """Accept only questions asking for user-provided discriminators."""
+    text = re.sub(r"\s+", "", (question or "").strip())
+    if not text or len(text) > 120:
+        return False
+    forbidden = ("标准是什么", "规定是什么", "答案是什么", "分值是多少", "加分标准", "具体规则")
+    if any(marker in text for marker in forbidden):
+        return False
+    discriminators = ("请确认", "是否", "哪个", "哪一", "哪种", "是…还是", "是还是",
+                      "提供证书", "提供日期", "说明版本", "具体阶段", "具体岗位")
+    return any(marker in text for marker in discriminators)
+
+
 def _strong_direct_evidence_match(query: str, chunks: List[dict]) -> bool:
     """Bounded false-negative guard for an evidence judge.
 
@@ -417,7 +430,8 @@ def judge_enough(state: AgentState) -> AgentState:
         return _set_failure(state, "evidence_decision_invalid", EVIDENCE_DECISION_FAILURE_MESSAGE)
     state["info_enough"] = res["enough"]
     clarification = res.get("clarification_question", "")
-    if not state["info_enough"] and isinstance(clarification, str) and clarification.strip():
+    if (not state["info_enough"] and isinstance(clarification, str)
+            and _usable_clarification(clarification)):
         state["clarification_question"] = clarification.strip()
         state["answer_status"] = "needs_clarification"
         return _set_failure(state, "needs_clarification", clarification.strip())
