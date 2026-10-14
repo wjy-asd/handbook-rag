@@ -30,6 +30,19 @@ EVIDENCE_DECISION_FAILURE_MESSAGE = "暂时无法可靠判断检索证据是否�
 CITATION_FAILURE_MESSAGE = "检索到的内容来源信息不完整，暂不能安全生成可追溯答案。"
 ANSWER_CITATION_REQUIRED_MESSAGE = "回答缺少可验证的证据引用，暂不能安全生成答案。"
 CLARIFICATION_MESSAGE = "请补充必要条件后，我再根据当前文档继续判断。"
+GENERATION_JSON_FAILURE_MESSAGE = "模型未返回可验证的结构化答案，本次未生成答案。"
+GENERATION_ANSWER_MISSING_MESSAGE = "模型返回的答案字段不完整，本次未生成答案。"
+GENERATION_CITATION_MISSING_MESSAGE = "模型未返回可验证的引用列表，本次未生成答案。"
+
+GENERATION_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "answer": {"type": "string"},
+        "citationChunkIds": {"type": "array", "items": {"type": "string"}},
+    },
+    "required": ["answer", "citationChunkIds"],
+    "additionalProperties": False,
+}
 # ==========================================================
 
 llm = ChatOllama(
@@ -37,6 +50,37 @@ llm = ChatOllama(
     base_url=OLLAMA_BASE_URL,
     temperature=0.1
 )
+# The normal ``llm`` remains the shared intent/judge client.  Generation uses
+# a separate schema-constrained client only when the module client is still
+# the default one.  Tests and callers that replace ``llm`` therefore keep
+# their existing injection contract.
+_default_llm = llm
+_schema_generation_llm = None
+
+
+def _generation_model(use_schema: bool = True):
+    global _schema_generation_llm
+    if llm is not _default_llm or not use_schema:
+        return llm
+    if _schema_generation_llm is None:
+        _schema_generation_llm = ChatOllama(
+            model=MODEL_NAME,
+            base_url=OLLAMA_BASE_URL,
+            temperature=0.0,
+            format=GENERATION_SCHEMA,
+        )
+    return _schema_generation_llm
+
+
+def _response_text(response: Any) -> str:
+    """Normalize ChatOllama AIMessage and test/fallback responses."""
+    if isinstance(response, dict):
+        return json.dumps(response, ensure_ascii=False)
+    content = getattr(response, "content", response)
+    if isinstance(content, list):
+        return "".join(str(item.get("text", item)) if isinstance(item, dict) else str(item)
+                       for item in content)
+    return str(content or "")
 # Delay opening Chroma until a retrieval is actually requested.  This keeps
 # importing the graph side-effect free and makes isolated graph tests possible.
 chroma_client = None
@@ -139,6 +183,15 @@ def _extract_structured_answer(text: str):
         prose = prose.lstrip("{ \t\r\n").strip()
         if prose and ids:
             return {"answer": prose, "citationChunkIds": ids}
+
+    # Backward-compatible parsing for the legacy explicit citation tag.  The
+    # tag is still treated as a model-selected ID and is later checked against
+    # the current context allow-list; it is not inferred from candidate data.
+    legacy_ids = re.findall(r"\[chunkId=([^\]]+)\]", text or "")
+    if legacy_ids:
+        answer = (text or "").strip()
+        if answer:
+            return {"answer": answer, "citationChunkIds": legacy_ids}
     return None
 
 
@@ -579,8 +632,13 @@ def generate_reply(state: AgentState) -> AgentState:
 历史对话：{history_text}
 用户问题：{state['query']}
 """
-    resp = llm.invoke(prompt)
-    raw_answer = resp.content.strip()
+    generation_model = _generation_model(bool(state.get("need_retrieval")))
+    try:
+        resp = generation_model.invoke(prompt)
+        raw_answer = _response_text(resp).strip()
+    except Exception:
+        state["failure_reason"] = "generation_model_error"
+        return state
     structured = _extract_structured_answer(raw_answer)
     if not (isinstance(structured, dict) and isinstance(structured.get("answer"), str)
             and isinstance(structured.get("citationChunkIds"), list)
@@ -588,11 +646,12 @@ def generate_reply(state: AgentState) -> AgentState:
         # Bounded repair only asks the model to preserve the same answer and
         # choose IDs from the same context. It never invents or widens IDs.
         try:
-            repaired = llm.invoke(prompt + f"\n上一轮输出不是有效结构化 JSON：{raw_answer[:1000]}\n请只输出合法 JSON，并仅使用上下文中的 citationChunkIds。")
-            repaired_structured = _extract_structured_answer(repaired.content.strip())
+            repaired = generation_model.invoke(prompt + f"\n上一轮输出不是有效结构化 JSON：{raw_answer[:1000]}\n请只输出合法 JSON，并仅使用上下文中的 citationChunkIds。")
+            repaired_text = _response_text(repaired).strip()
+            repaired_structured = _extract_structured_answer(repaired_text)
             if isinstance(repaired_structured, dict):
                 structured = repaired_structured
-                raw_answer = repaired.content.strip()
+                raw_answer = repaired_text
         except Exception:
             pass
     if isinstance(structured, dict) and isinstance(structured.get("answer"), str) \
@@ -616,8 +675,22 @@ def generate_reply(state: AgentState) -> AgentState:
                         for question in unsupported)
                 state["answer_status"] = "partially_answered"
     else:
-        state["final_answer"] = raw_answer
-        state["answer_status"] = "text_fallback"
+        # Non-retrieval conversational answers intentionally have no citation
+        # contract.  Keep the existing lightweight chat behavior.
+        if not state.get("need_retrieval"):
+            state["final_answer"] = raw_answer
+            state["answer_status"] = "text_fallback"
+            return state
+        parsed = extract_json(raw_answer)
+        if not isinstance(parsed, dict):
+            state["failure_reason"] = "generation_json_invalid"
+        elif not isinstance(parsed.get("answer"), str):
+            state["failure_reason"] = "generation_answer_missing"
+        elif not isinstance(parsed.get("citationChunkIds"), list):
+            state["failure_reason"] = "generation_citation_missing"
+        else:
+            state["failure_reason"] = "generation_json_invalid"
+        state["answer_status"] = "generation_failed"
     return state
 
 
@@ -636,6 +709,10 @@ def no_answer(state: AgentState) -> AgentState:
         "retrieval_error": RETRIEVAL_FAILURE_MESSAGE,
         "citation_metadata_missing": CITATION_FAILURE_MESSAGE,
         "answer_citation_invalid": CITATION_FAILURE_MESSAGE,
+        "generation_model_error": GENERATION_JSON_FAILURE_MESSAGE,
+        "generation_json_invalid": GENERATION_JSON_FAILURE_MESSAGE,
+        "generation_answer_missing": GENERATION_ANSWER_MISSING_MESSAGE,
+        "generation_citation_missing": GENERATION_CITATION_MISSING_MESSAGE,
     }
     state["final_answer"] = messages.get(state.get("failure_reason"), NO_ANSWER_MESSAGE)
     return state
@@ -658,6 +735,9 @@ def validate_answer_citation_records(state: AgentState) -> AgentState:
     """Post-generation provenance check, separate from evidence validation."""
     if not state.get("need_retrieval"):
         state["answer_citation_status"] = "not_applicable"
+        return state
+    if (state.get("failure_reason") or "").startswith("generation_"):
+        state["answer_citation_status"] = "not_run_generation_failure"
         return state
     if state.get("answer_citation_ids") is not None:
         state["answer_citation_ids"] = resolve_citation_ids(

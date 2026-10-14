@@ -94,7 +94,7 @@ class AgentGraphReliabilityTests(unittest.TestCase):
 
         self.assertEqual(answer, "满足相关规定。[chunkId=chunk-test]")
         self.assertEqual(self.retriever.calls, 1)
-        self.assertEqual(len(llm.calls), 4)
+        self.assertEqual(len(llm.calls), 3)
 
     def test_insufficient_evidence_retries_with_rewritten_query(self):
         llm = FakeLLM([
@@ -335,6 +335,28 @@ class AgentGraphReliabilityTests(unittest.TestCase):
         self.assertEqual(state["final_answer"], "依据制度回答")
         self.assertEqual(state["answer_status"], "structured")
         self.assertEqual(state["answer_citation_status"], "verified_provenance_only")
+
+    def test_generation_contract_failure_is_distinct_from_citation_failure(self):
+        llm = FakeLLM([
+            '{"need_retrieval": true, "rewrite_query": "制度"}',
+            '{"enough": true, "new_query": ""}',
+            '不是 JSON',
+            '仍然不是 JSON',
+        ])
+        agent_graph.llm = llm
+
+        state = agent_graph.run_agent_state("制度是什么？")
+
+        self.assertEqual(state["failure_reason"], "generation_json_invalid")
+        self.assertEqual(state["answer_citation_status"], "not_run_generation_failure")
+        self.assertEqual(state["final_answer"], agent_graph.GENERATION_JSON_FAILURE_MESSAGE)
+
+    def test_generation_schema_requires_answer_and_citation_fields(self):
+        self.assertEqual(
+            agent_graph.GENERATION_SCHEMA["required"],
+            ["answer", "citationChunkIds"],
+        )
+        self.assertFalse(agent_graph.GENERATION_SCHEMA["additionalProperties"])
 
     def test_direct_retrieved_phrase_recovers_judge_false_negative(self):
         self.retriever = FakeRetriever(chunks=[{
