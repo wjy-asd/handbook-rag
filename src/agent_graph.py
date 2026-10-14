@@ -614,6 +614,7 @@ def generate_reply(state: AgentState) -> AgentState:
  2. 只输出标准 JSON：{{"answer":"回答", "citationChunkIds":["上下文中的chunkId"]}}
 3. citationChunkIds 只能选择参考文档中真实出现的 chunkId；无法支持时返回空数组和拒答 answer
 4. 不要自行填写文件名或页码，系统会根据 citationChunkIds 补全来源
+   本轮唯一允许的 citationChunkIds 白名单为：{json.dumps([str((item.get('metadata') or {}).get('chunkId')) for item in state.get('context_chunks') or [] if (item.get('metadata') or {}).get('chunkId')], ensure_ascii=False)}
 5. 语言简洁，承接上文语义
 6. 逐项核对问题对象、类别、参赛/获奖状态、级别、时间和身份等限定条件；
    只有正文明确适用的规则才能回答。相似关键词或不同类别条款不能互相替代。
@@ -657,6 +658,31 @@ def generate_reply(state: AgentState) -> AgentState:
     if isinstance(structured, dict) and isinstance(structured.get("answer"), str) \
             and isinstance(structured.get("citationChunkIds"), list) \
             and all(isinstance(item, str) for item in structured["citationChunkIds"]):
+        allowed_ids = {
+            str((item.get("metadata") or {}).get("chunkId"))
+            for item in state.get("context_chunks") or []
+            if (item.get("metadata") or {}).get("chunkId")
+        }
+        invalid_ids = [item for item in structured["citationChunkIds"] if item not in allowed_ids]
+        # One bounded, schema-constrained repair is allowed for a model that
+        # returned a well-formed object but copied a page label or truncated
+        # ID.  The repair must choose an exact ID from this request-local
+        # whitelist; no suffix matching or candidate inference is performed.
+        if invalid_ids and state.get("need_retrieval") and generation_model is not llm:
+            try:
+                repaired = generation_model.invoke(
+                    prompt + "\n上一轮 citationChunkIds 无效。请保留 answer 原意，只能从以下完整白名单逐字复制引用 ID："
+                    + json.dumps(sorted(allowed_ids), ensure_ascii=False)
+                )
+                repaired_structured = _extract_structured_answer(_response_text(repaired).strip())
+                if (isinstance(repaired_structured, dict)
+                        and isinstance(repaired_structured.get("answer"), str)
+                        and isinstance(repaired_structured.get("citationChunkIds"), list)
+                        and all(isinstance(item, str) and item in allowed_ids
+                                for item in repaired_structured["citationChunkIds"])):
+                    structured = repaired_structured
+            except Exception:
+                pass
         state["final_answer"] = structured["answer"].strip()
         state["answer_citation_ids"] = structured["citationChunkIds"]
         state["answer_status"] = "structured"
