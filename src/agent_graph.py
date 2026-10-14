@@ -225,6 +225,19 @@ def _missing_scope_qualifier(query: str, chunks: List[dict]) -> bool:
     return any(qualifier in text and qualifier not in evidence for qualifier in qualifiers)
 
 
+def _safe_evidence_rewrite(candidate: Any, fallback: str) -> str:
+    """Keep Judge rewrites short, query-like, and independent of model prose."""
+    if not isinstance(candidate, str):
+        return fallback
+    value = re.sub(r"\s+", " ", candidate).strip()
+    if not value or len(value) > 120:
+        return fallback
+    prose_markers = ("请提供", "请确认", "转换为JSON", "只输出", "上一轮输出")
+    if any(marker in value for marker in prose_markers):
+        return fallback
+    return value
+
+
 def _split_subquestions(query: str) -> List[str]:
     """Split explicit multi-question input without trying to infer answers."""
     parts = [part.strip(" ，,\t\r\n") for part in re.split(r"[？?!！;；]", query or "")]
@@ -437,7 +450,8 @@ def judge_enough(state: AgentState) -> AgentState:
         state["info_enough"] = True
         state["evidence_guard"] = "direct_phrase_recovery"
     if not state["info_enough"]:
-        new_query = res.get("new_query")
+        new_query = _safe_evidence_rewrite(
+            res.get("new_query"), state.get("retrieve_query") or state.get("query", ""))
         if state.get("subquestion_judgments") and not any(
                 item.get("supported") for item in state["subquestion_judgments"]):
             # No subquestion has accepted evidence.  An empty rewrite is not

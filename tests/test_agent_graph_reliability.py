@@ -146,6 +146,15 @@ class AgentGraphReliabilityTests(unittest.TestCase):
 
         self.assertEqual(value, {"enough": True, "new_query": "竞赛类别"})
 
+    def test_evidence_rewrite_rejects_model_explanation_as_query(self):
+        self.assertEqual(
+            agent_graph._safe_evidence_rewrite(
+                "请确认以下补充通知是否完整：这是一段模型解释，不是检索词。",
+                "蓝桥杯竞赛类别",
+            ),
+            "蓝桥杯竞赛类别",
+        )
+
     def test_structured_answer_parser_accepts_prose_plus_explicit_citation_list(self):
         value = agent_graph._extract_structured_answer(
             '根据文档，具体类别仍需以目录认定为准。\n'
