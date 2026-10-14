@@ -29,6 +29,7 @@ RETRIEVAL_FAILURE_MESSAGE = "知识库检索服务暂时不可用，请稍后重
 EVIDENCE_DECISION_FAILURE_MESSAGE = "暂时无法可靠判断检索证据是否足够，请稍后重试。"
 CITATION_FAILURE_MESSAGE = "检索到的内容来源信息不完整，暂不能安全生成可追溯答案。"
 ANSWER_CITATION_REQUIRED_MESSAGE = "回答缺少可验证的证据引用，暂不能安全生成答案。"
+CLARIFICATION_MESSAGE = "请补充必要条件后，我再根据当前文档继续判断。"
 # ==========================================================
 
 llm = ChatOllama(
@@ -60,6 +61,7 @@ class AgentState(TypedDict):
     answer_citation_status: Optional[str]
     answer_citation_ids: Optional[List[str]]
     answer_status: Optional[str]
+    clarification_question: Optional[str]
     evidence_guard: Optional[str]
     subquestion_judgments: Optional[List[dict]]
     retriever_backend: Optional[Any]
@@ -151,7 +153,12 @@ def _extract_evidence_decision(text: str):
     parsed = extract_json(text)
     if isinstance(parsed, dict) and isinstance(parsed.get("enough"), bool):
         new_query = parsed.get("new_query", "")
-        return parsed if isinstance(new_query, str) else None
+        if not isinstance(new_query, str):
+            return None
+        clarification = parsed.get("clarification_question", "")
+        if clarification and not isinstance(clarification, str):
+            return None
+        return parsed
     match = re.search(r'"enough"\s*:\s*(true|false)', text or "", re.I)
     if not match:
         return None
@@ -336,13 +343,17 @@ def configure_retriever(backend) -> None:
 
 def judge_enough(state: AgentState) -> AgentState:
     """节点3：判断检索内容是否充足，携带历史上下文"""
+    # A new retrieval result starts a fresh evidence decision.  Do not carry a
+    # terminal reason from a previous Judge pass into this pass; otherwise a
+    # later valid decision can be routed to no_answer as evidence_insufficient.
+    state["failure_reason"] = None
     history_text = "\n".join([f"{item['role']}:{item['content']}" for item in state["chat_history"]])
     chunk_text = "\n".join([f"元数据:{c['metadata']} 内容:{c['content']}" for c in state["context_chunks"]])
     prompt = """
 严格硬性要求：
 1. 只输出标准半角JSON，禁止任何额外文字
 2. 符号全部英文半角
-格式：{"enough":true/false,"new_query":"新检索词"}
+格式：{"enough":true/false,"new_query":"新检索词","clarification_question":"可选澄清问题"}
 结合历史对话，判断下面文档内容是否足够回答用户当前问题，如果信息不足，优化检索关键词。
 判定标准：
 3. 只要任一候选文档直接包含问题所问的事实、规则、目的、条件、流程或数字，
@@ -352,13 +363,18 @@ def judge_enough(state: AgentState) -> AgentState:
    enough=false；此时 new_query 必须是具体、可检索的新查询词。
 6. 例如用户问“考试主要想检查学生哪些方面？”，候选若写明“检查与评价学生对
    教学内容的掌握程度以及应用与创新能力”，这属于直接语义支持，必须 enough=true。
-        7. 只有标题、目录或章节名称是导航信息，不能单独支持具体事实、数字、日期、条件或流程；
-           需要继续使用同一父子结构中的正文证据，否则返回 enough=false。
-8. “证据相关”不等于“证据适用”。回答前必须核对问题中的对象、竞赛/业务类别、
+7. 只有标题、目录或章节名称是导航信息，不能单独支持具体事实、数字、日期、条件或流程；
+   需要继续使用同一父子结构中的正文证据，否则返回 enough=false。
+8. 只核对当前问题实际询问的条件。若用户只问对象的类别，不要额外要求证明
+   用户是否参赛、是否获奖或最终积分；这些条件只有在问题明确询问时才是必要条件。
+9. “证据相关”不等于“证据适用”。回答前必须核对问题中的对象、竞赛/业务类别、
    参赛还是获奖、等级、时间、身份和其他限定条件，是否都被同一条款或明确关联条款支持。
    仅有相同的“省级/国家级/比赛”等词，或另一类别的规则，不足以判定 enough=true。
    若文档只给出一般分类、但没有证明某个具体项目属于该分类，应返回 enough=false，
    或在存在可回答部分时仅接受该部分，不得替用户完成类别归属。
+10. 如果候选文档显示存在多个适用分支，而用户缺少决定分支所需的关键条件，
+    返回 enough=false，并增加 clarification_question 字段提出一个简短澄清问题；
+    不要把这种情况伪装成系统错误，也不要猜测具体结果。
 """
     msg = prompt + f"\n【历史对话】：{history_text}\n【用户当前问题】：{state['query']}\n【已有文档】：{chunk_text}"
     try:
@@ -370,13 +386,18 @@ def judge_enough(state: AgentState) -> AgentState:
         # One bounded format-repair call addresses local-model JSON drift;
         # it does not change the evidence or retrieval decision itself.
         try:
-            repaired = llm.invoke(msg + "\n上一轮输出不是有效 JSON。请只返回格式为 {\"enough\":true/false,\"new_query\":\"...\"} 的 JSON，不要添加任何文字。")
+            repaired = llm.invoke(msg + "\n上一轮输出不是有效 JSON。请只返回格式为 {\"enough\":true/false,\"new_query\":\"...\",\"clarification_question\":\"...\"} 的 JSON，不要添加任何文字。")
             res = _extract_evidence_decision(repaired.content.strip())
         except Exception:
             return _set_failure(state, "evidence_model_error", EVIDENCE_DECISION_FAILURE_MESSAGE)
     if not isinstance(res, dict) or not isinstance(res.get("enough"), bool):
         return _set_failure(state, "evidence_decision_invalid", EVIDENCE_DECISION_FAILURE_MESSAGE)
     state["info_enough"] = res["enough"]
+    clarification = res.get("clarification_question", "")
+    if not state["info_enough"] and isinstance(clarification, str) and clarification.strip():
+        state["clarification_question"] = clarification.strip()
+        state["answer_status"] = "needs_clarification"
+        return _set_failure(state, "needs_clarification", clarification.strip())
 
     # A multi-part question must not be treated as all-or-nothing.  Ask for a
     # bounded, structured coverage decision against the same retrieved context.
@@ -567,6 +588,7 @@ def no_answer(state: AgentState) -> AgentState:
     messages = {
         "retrieval_limit": NO_ANSWER_MESSAGE,
         "evidence_insufficient": NO_ANSWER_MESSAGE,
+        "needs_clarification": CLARIFICATION_MESSAGE,
         "intent_model_error": DECISION_FAILURE_MESSAGE,
         "intent_decision_invalid": DECISION_FAILURE_MESSAGE,
         "evidence_model_error": EVIDENCE_DECISION_FAILURE_MESSAGE,
@@ -690,6 +712,7 @@ def run_agent_state(
         "answer_citation_status": None,
         "answer_citation_ids": None,
         "answer_status": None,
+        "clarification_question": None,
         "evidence_guard": None,
         "subquestion_judgments": None,
         "retriever_backend": retriever_backend_override,
