@@ -123,6 +123,22 @@ class AgentGraphReliabilityTests(unittest.TestCase):
         self.assertEqual(state["failure_reason"], "evidence_insufficient")
         self.assertEqual(self.embedding.queries, ["合同签订日期是什么？"])
 
+    def test_json_parser_repairs_literal_control_chars_inside_answer_string(self):
+        value = agent_graph.extract_json(
+            '{"answer":"第一行\n第二行", "citationChunkIds":["chunk-test"]}'
+        )
+
+        self.assertEqual(value["answer"], "第一行\n第二行")
+        self.assertEqual(value["citationChunkIds"], ["chunk-test"])
+
+    def test_structured_answer_parser_tolerates_unescaped_quote_in_answer(self):
+        value = agent_graph._extract_structured_answer(
+            '{"answer":"课程“计算机应用基础"的成绩", "citationChunkIds":["chunk-test"]}'
+        )
+
+        self.assertEqual(value["answer"], "课程“计算机应用基础\"的成绩")
+        self.assertEqual(value["citationChunkIds"], ["chunk-test"])
+
     def test_request_local_backend_does_not_use_shared_retriever(self):
         backend_a = FakeBackend("doc-a:chunk", "Alpha 规定为蓝色窗口。")
         backend_b = FakeBackend("doc-b:chunk", "Beta 规定为绿色窗口。")

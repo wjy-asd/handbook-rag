@@ -81,8 +81,49 @@ def extract_json(text: str):
         try:
             return json.loads(json_str)
         except Exception:
-            pass
+            # Small local chat models sometimes emit literal newlines/tabs
+            # inside a JSON string. Escape only those control characters while
+            # respecting quoted strings; do not alter IDs or other content.
+            repaired = []
+            in_string = False
+            escaped = False
+            for char in json_str:
+                if char == '"' and not escaped:
+                    in_string = not in_string
+                if in_string and char == "\n":
+                    repaired.append("\\n")
+                elif in_string and char == "\r":
+                    repaired.append("\\r")
+                elif in_string and char == "\t":
+                    repaired.append("\\t")
+                else:
+                    repaired.append(char)
+                if char == "\\" and not escaped:
+                    escaped = True
+                else:
+                    escaped = False
+            try:
+                return json.loads("".join(repaired))
+            except Exception:
+                pass
     return None
+
+
+def _extract_structured_answer(text: str):
+    """Tolerate local-model quote/control drift without widening citations."""
+    parsed = extract_json(text)
+    if isinstance(parsed, dict) and isinstance(parsed.get("answer"), str) \
+            and isinstance(parsed.get("citationChunkIds"), list) \
+            and all(isinstance(item, str) for item in parsed["citationChunkIds"]):
+        return parsed
+    match = re.search(
+        r'"answer"\s*:\s*"(?P<answer>.*?)"\s*,\s*"citationChunkIds"\s*:\s*\[(?P<ids>.*?)\]',
+        text or "", re.S)
+    if not match:
+        return None
+    answer = match.group("answer").replace("\\n", "\n").replace("\\\"", '"')
+    ids = re.findall(r'"([^"\r\n]*)"', match.group("ids"))
+    return {"answer": answer, "citationChunkIds": ids}
 
 
 def _max_attempts(state: AgentState) -> int:
@@ -416,7 +457,7 @@ def generate_reply(state: AgentState) -> AgentState:
 """
     resp = llm.invoke(prompt)
     raw_answer = resp.content.strip()
-    structured = extract_json(raw_answer)
+    structured = _extract_structured_answer(raw_answer)
     if not (isinstance(structured, dict) and isinstance(structured.get("answer"), str)
             and isinstance(structured.get("citationChunkIds"), list)
             and all(isinstance(item, str) for item in structured["citationChunkIds"])):
@@ -424,7 +465,7 @@ def generate_reply(state: AgentState) -> AgentState:
         # choose IDs from the same context. It never invents or widens IDs.
         try:
             repaired = llm.invoke(prompt + f"\n上一轮输出不是有效结构化 JSON：{raw_answer[:1000]}\n请只输出合法 JSON，并仅使用上下文中的 citationChunkIds。")
-            repaired_structured = extract_json(repaired.content.strip())
+            repaired_structured = _extract_structured_answer(repaired.content.strip())
             if isinstance(repaired_structured, dict):
                 structured = repaired_structured
                 raw_answer = repaired.content.strip()
