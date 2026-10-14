@@ -196,6 +196,12 @@ def _safe_non_retrieval_query(query: str) -> bool:
     return text in {"你好", "您好", "嗨", "hello", "hi", "谢谢", "谢谢你", "再见"}
 
 
+def _is_clarification_nonanswer(query: str) -> bool:
+    """Recognize a user's inability to supply a requested discriminator."""
+    text = re.sub(r"[，。！？!?、\s]", "", (query or "").strip().lower())
+    return text in {"不知道", "不清楚", "不确定", "不知道具体级别", "不清楚具体级别"}
+
+
 def _strong_direct_evidence_match(query: str, chunks: List[dict]) -> bool:
     """Bounded false-negative guard for an evidence judge.
 
@@ -217,7 +223,8 @@ def _strong_direct_evidence_match(query: str, chunks: List[dict]) -> bool:
     # present in the retrieved evidence before a Judge false negative can be
     # recovered; otherwise generic rules such as grading policy could be
     # mistaken for an individual's grades.
-    scope_qualifiers = ("我", "个人", "这学期", "今天", "明天", "本周", "下周", "今年", "名额", "名单")
+    scope_qualifiers = ("我的成绩", "我的申请", "我的名单", "我这学期", "我今天",
+                        "我明天", "今天", "明天", "本周", "下周", "今年", "名额", "名单")
     if any(qualifier in text and qualifier not in evidence for qualifier in scope_qualifiers):
         return False
     hits = [phrase for phrase in phrases if phrase and phrase in evidence]
@@ -228,7 +235,8 @@ def _missing_scope_qualifier(query: str, chunks: List[dict]) -> bool:
     """Detect current/personal/quota qualifiers absent from retrieved evidence."""
     text = re.sub(r"[^\u4e00-\u9fffA-Za-z0-9]", "", query or "")
     evidence = "\n".join(str(item.get("content") or "") for item in chunks)
-    qualifiers = ("我", "个人", "这学期", "今天", "明天", "本周", "下周", "今年", "名额", "名单")
+    qualifiers = ("我的成绩", "我的申请", "我的名单", "我这学期", "我今天",
+                  "我明天", "今天", "明天", "本周", "下周", "今年", "名额", "名单")
     return any(qualifier in text and qualifier not in evidence for qualifier in qualifiers)
 
 
@@ -265,6 +273,21 @@ def _extract_json_list(text: str):
 def judge_intent(state: AgentState) -> AgentState:
     """节点1：意图判断，携带完整历史上下文，识别指代问题（承接上文奖学金）"""
     history_text = "\n".join([f"{item['role']}:{item['content']}" for item in state["chat_history"]])
+    if _is_clarification_nonanswer(state["query"]) and state["chat_history"]:
+        previous_user = next(
+            (item.get("content", "") for item in reversed(state["chat_history"])
+             if item.get("role") == "user" and item.get("content")),
+            "",
+        )
+        if previous_user:
+            state["query"] = (
+                f"{previous_user}\n\n"
+                "用户无法补充澄清条件；请仅回答当前文档能够确定的部分，"
+                "并明确说明仍缺少的条件，不要猜测。"
+            )
+            state["need_retrieval"] = True
+            state["retrieve_query"] = previous_user
+            return state
     # 优先拦截时间类问题，直接返回结果，不走检索
     if any(k in state["query"] for k in ["星期几", "几号", "今天日期", "现在几点"]):
         state["need_retrieval"] = False
@@ -528,6 +551,9 @@ def generate_reply(state: AgentState) -> AgentState:
 6. 逐项核对问题对象、类别、参赛/获奖状态、级别、时间和身份等限定条件；
    只有正文明确适用的规则才能回答。相似关键词或不同类别条款不能互相替代。
 7. 如果文档没有证明具体项目属于某个类别，必须明确说明无法确认适用条款，不能推断分数。
+8. 对数值回答必须保留原文中的指标名称、单位、制度名称和适用条件；成绩折算分、
+   五育分、学分、金额、比例、名次等不能互相改名或换算。若无法确认指标对应关系，
+   只能说明差异和缺失条件，不能给出合并后的数字。
 {partial_guidance}
 历史对话：{history_text}
 用户问题：{state['query']}

@@ -200,6 +200,22 @@ class AgentGraphReliabilityTests(unittest.TestCase):
         self.assertEqual(state["answer_status"], "structured")
         self.assertEqual(state["answer_citation_status"], "verified_provenance_only")
 
+    def test_clarification_nonanswer_preserves_previous_information_need(self):
+        agent_graph.llm = FakeLLM([
+            '{"enough":true,"new_query":""}',
+            '{"answer":"现有文档只能确认存在多种竞赛等级，具体分值仍需赛事级别。","citationChunkIds":["chunk-test"]}',
+        ])
+
+        state = agent_graph.run_agent_state(
+            "不知道",
+            [{"role": "user", "content": "我拿了二等奖，可以加多少分？"},
+             {"role": "assistant", "content": "请确认是省赛还是全国总决赛？"}],
+            max_retrieval_attempts=1,
+        )
+
+        self.assertIn("我拿了二等奖", state["query"])
+        self.assertEqual(state["retrieve_query"], "我拿了二等奖，可以加多少分？")
+
     def test_request_local_backend_does_not_use_shared_retriever(self):
         backend_a = FakeBackend("doc-a:chunk", "Alpha 规定为蓝色窗口。")
         backend_b = FakeBackend("doc-b:chunk", "Beta 规定为绿色窗口。")
