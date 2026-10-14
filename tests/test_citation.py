@@ -1,6 +1,9 @@
 import unittest
 
-from src.citation import build_citations, resolve_citation_ids, validate_answer_citations, validate_citations
+from src.citation import (
+    assign_evidence_refs, build_citations, resolve_citation_ids,
+    resolve_evidence_refs, validate_answer_citations, validate_citations,
+)
 
 
 class CitationTests(unittest.TestCase):
@@ -81,6 +84,21 @@ class CitationTests(unittest.TestCase):
     def test_unique_long_model_id_suffix_is_resolved_to_canonical_id(self):
         citations = [{**build_citations([self.chunk])[0], "chunkId": "doc-1:12345678"}]
         self.assertEqual(resolve_citation_ids(["12345678"], citations), ["doc-1:12345678"])
+
+    def test_request_local_short_refs_map_only_to_current_context(self):
+        second = {**self.chunk, "metadata": {**self.chunk["metadata"], "chunkId": "chunk-2"}}
+        refs = assign_evidence_refs([self.chunk, second])
+        self.assertEqual(refs, {"E1": "chunk-1", "E2": "chunk-2"})
+        self.assertEqual(resolve_evidence_refs(["E1", "E2"], refs), (["chunk-1", "chunk-2"], "ok"))
+        self.assertEqual(resolve_evidence_refs(["E99"], refs)[1], "evidence_ref_not_in_request")
+        self.assertEqual(resolve_evidence_refs(["E1", "E1"], refs)[1], "duplicate_evidence_ref")
+
+    def test_navigation_only_reference_cannot_support_fact(self):
+        citation = build_citations([{**self.chunk, "content": "第一章",
+                                     "metadata": {**self.chunk["metadata"], "heading": "第一章"}}])[0]
+        valid, reason = validate_answer_citations("事实", [citation], ["chunk-1"])
+        self.assertFalse(valid)
+        self.assertEqual(reason, "navigation_only_citation")
 
     def test_structured_model_id_trailing_punctuation_is_tolerated(self):
         citations = build_citations([self.chunk])

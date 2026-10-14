@@ -152,7 +152,7 @@ def create_app(manager: Optional[DocumentManager] = None):
             "structuredAnswer": {
                 "answer": state["final_answer"],
                 "status": state.get("answer_status") or state.get("answer_citation_status"),
-                "citationChunkIds": state.get("answer_citation_ids") or [],
+                "citationRefs": state.get("answer_citation_refs") or [],
                 "citationChunkIds": state.get("answer_citation_ids") or [],
                 "candidateSources": candidate_sources,
                 "supportingCitations": supporting_sources,

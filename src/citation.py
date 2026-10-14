@@ -8,6 +8,32 @@ from typing import Any, Dict, Iterable, List, Tuple
 REQUIRED_CITATION_FIELDS = ("documentId", "chunkId", "fileName", "source")
 
 
+def assign_evidence_refs(chunks: Iterable[Dict[str, Any]]) -> Dict[str, str]:
+    """Create a request-local short reference map for model generation.
+
+    The map is deliberately derived only from the current context.  It is
+    never persisted or inferred from page numbers.
+    """
+    result: Dict[str, str] = {}
+    for index, chunk in enumerate(chunks, 1):
+        chunk_id = (chunk.get("metadata") or {}).get("chunkId")
+        if chunk_id:
+            result[f"E{index}"] = str(chunk_id)
+    return result
+
+
+def resolve_evidence_refs(refs: Iterable[str], ref_map: Dict[str, str]) -> Tuple[List[str], str]:
+    """Resolve model-selected E-numbers without guessing or suffix matching."""
+    values = list(refs or [])
+    if not values:
+        return [], "empty_evidence_refs"
+    if len(set(values)) != len(values):
+        return [], "duplicate_evidence_ref"
+    if any(value not in ref_map for value in values):
+        return [], "evidence_ref_not_in_request"
+    return [ref_map[value] for value in values], "ok"
+
+
 def build_citations(chunks: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
     citations = []
     for chunk in chunks:
@@ -112,7 +138,12 @@ def validate_answer_citations(
     references = list(citation_ids) if citation_ids is not None else extract_answer_citation_ids(answer)
     if not references:
         return False, "candidate_sources_only"
+    if len(set(references)) != len(references):
+        return False, "duplicate_answer_citation"
     allowed = {str(item["chunkId"]) for item in citations}
     if any(reference not in allowed for reference in references):
         return False, "answer_citation_not_in_context"
+    selected = [item for item in citations if str(item["chunkId"]) in references]
+    if selected and all(item.get("evidenceRole") == "navigation" for item in selected):
+        return False, "navigation_only_citation"
     return True, "verified_provenance_only"

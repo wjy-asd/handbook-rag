@@ -5,7 +5,7 @@ LangGraph Agent 智能体
 ✅ 使用本机已存在模型：qwen2.5:7b-instruct-q4_K_M + bge-m3:latest
 ✅ 修复：上下文记忆生效 + 实时星期准确获取 + JSON容错
 """
-from typing import Any, TypedDict, List, Optional
+from typing import Any, Dict, TypedDict, List, Optional
 from langgraph.graph import StateGraph, END
 from langchain_ollama import ChatOllama
 import json
@@ -15,7 +15,14 @@ from datetime import datetime
 
 from src.vector_store import ChromaStore
 from src.embedding import OllamaEmbedding
-from src.citation import build_citations, validate_citations, validate_answer_citations, resolve_citation_ids
+from src.citation import (
+    assign_evidence_refs,
+    build_citations,
+    resolve_evidence_refs,
+    validate_citations,
+    validate_answer_citations,
+    resolve_citation_ids,
+)
 
 # ========== 模型配置（和你本地ollama list保持一致） ==========
 MODEL_NAME = "qwen2.5:7b-instruct-q4_K_M"
@@ -38,9 +45,9 @@ GENERATION_SCHEMA = {
     "type": "object",
     "properties": {
         "answer": {"type": "string"},
-        "citationChunkIds": {"type": "array", "items": {"type": "string"}},
+        "citationRefs": {"type": "array", "items": {"type": "string", "pattern": "^E[1-9][0-9]*$"}},
     },
-    "required": ["answer", "citationChunkIds"],
+    "required": ["answer", "citationRefs"],
     "additionalProperties": False,
 }
 # ==========================================================
@@ -104,6 +111,8 @@ class AgentState(TypedDict):
     citation_status: Optional[str]
     answer_citation_status: Optional[str]
     answer_citation_ids: Optional[List[str]]
+    answer_citation_refs: Optional[List[str]]
+    evidence_ref_map: Optional[Dict[str, str]]
     answer_status: Optional[str]
     clarification_question: Optional[str]
     evidence_guard: Optional[str]
@@ -158,31 +167,34 @@ def extract_json(text: str):
 def _extract_structured_answer(text: str):
     """Tolerate local-model quote/control drift without widening citations."""
     parsed = extract_json(text)
-    if isinstance(parsed, dict) and isinstance(parsed.get("answer"), str) \
-            and isinstance(parsed.get("citationChunkIds"), list) \
-            and all(isinstance(item, str) for item in parsed["citationChunkIds"]):
-        return parsed
+    if isinstance(parsed, dict) and isinstance(parsed.get("answer"), str):
+        if isinstance(parsed.get("citationRefs"), list) and all(isinstance(item, str) for item in parsed["citationRefs"]):
+            return parsed
+        if isinstance(parsed.get("citationChunkIds"), list) and all(isinstance(item, str) for item in parsed["citationChunkIds"]):
+            return parsed
     match = re.search(
-        r'"answer"\s*:\s*"(?P<answer>.*?)"\s*,\s*"citationChunkIds"\s*:\s*\[(?P<ids>.*?)\]',
+        r'"answer"\s*:\s*"(?P<answer>.*?)"\s*,\s*"(?:citationRefs|citationChunkIds)"\s*:\s*\[(?P<ids>.*?)\]',
         text or "", re.S)
     if match:
         answer = match.group("answer").replace("\\n", "\n").replace("\\\"", '"')
         ids = re.findall(r'"([^"\r\n]*)"', match.group("ids"))
-        return {"answer": answer, "citationChunkIds": ids}
+        key = "citationRefs" if "citationRefs" in match.group(0) else "citationChunkIds"
+        return {"answer": answer, key: ids}
 
     # Some local models put the answer in prose and emit a second JSON object
     # containing only citationChunkIds.  Keep the prose as-is, but accept IDs
     # only from that explicit list; the normal provenance validator still
     # checks every ID against the current context.
     ids_match = re.search(
-        r'"citationChunkIds"\s*:\s*\[(?P<ids>.*?)\]', text or "", re.S)
+        r'"(?:citationRefs|citationChunkIds)"\s*:\s*\[(?P<ids>.*?)\]', text or "", re.S)
     if ids_match:
         ids = re.findall(r'"([^"\r\n]*)"', ids_match.group("ids"))
         prose = re.sub(r'```(?:json)?|```', "", (text or "")[:ids_match.start()])
         prose = re.sub(r"[\r\n]\s*\{\s*$", "", prose)
         prose = prose.lstrip("{ \t\r\n").strip()
         if prose and ids:
-            return {"answer": prose, "citationChunkIds": ids}
+            key = "citationRefs" if "citationRefs" in ids_match.group(0) else "citationChunkIds"
+            return {"answer": prose, key: ids}
 
     # Backward-compatible parsing for the legacy explicit citation tag.  The
     # tag is still treated as a model-selected ID and is later checked against
@@ -225,6 +237,16 @@ def _extract_evidence_decision(text: str):
         except Exception:
             new_query = query_match.group("query")
     return {"enough": match.group(1).lower() == "true", "new_query": new_query}
+
+
+def _structured_citation_values(value: Any):
+    if not isinstance(value, dict) or not isinstance(value.get("answer"), str):
+        return None, None
+    if isinstance(value.get("citationRefs"), list) and all(isinstance(item, str) for item in value["citationRefs"]):
+        return "refs", value["citationRefs"]
+    if isinstance(value.get("citationChunkIds"), list) and all(isinstance(item, str) for item in value["citationChunkIds"]):
+        return "ids", value["citationChunkIds"]
+    return None, None
 
 
 def _max_attempts(state: AgentState) -> int:
@@ -420,6 +442,7 @@ def retrieve_docs(state: AgentState) -> AgentState:
     except Exception:
         return _set_failure(state, "retrieval_error", RETRIEVAL_FAILURE_MESSAGE)
     state["context_chunks"] = chunks
+    state["evidence_ref_map"] = assign_evidence_refs(chunks)
     state["citations"] = build_citations(chunks)
     return state
 
@@ -589,6 +612,8 @@ def generate_reply(state: AgentState) -> AgentState:
         return state
     history_text = "\n".join([f"{item['role']}:{item['content']}" for item in state["chat_history"]])
     if state["need_retrieval"]:
+        if not state.get("evidence_ref_map"):
+            state["evidence_ref_map"] = assign_evidence_refs(state.get("context_chunks") or [])
         chunk_list = []
         for item in state["context_chunks"]:
             metadata = item.get("metadata", {})
@@ -597,9 +622,10 @@ def generate_reply(state: AgentState) -> AgentState:
             pages = metadata.get("pages")
             location = f"来源页集合={pages}" if pages else f"第{page_start}-{page_end}页"
             chunk_id = metadata.get("chunkId", item.get("chunkId", "未知"))
-            # Keep the machine-selectable ID isolated from human-readable location
-            # text so small local models do not copy the page label into the ID.
-            chunk_list.append(f"【chunkId={chunk_id}】（{location}）{item['content']}")
+            ref = (state.get("evidence_ref_map") or {}).get(str(chunk_id), "")
+            # The model sees only a request-local short ref. The full ID stays
+            # server-side and is never selected by page-number-like text.
+            chunk_list.append(f"【evidenceRef={ref}】（{location}）{item['content']}")
         context = "\n".join(chunk_list)
         partial_guidance = ""
         if state.get("subquestion_judgments"):
@@ -611,10 +637,10 @@ def generate_reply(state: AgentState) -> AgentState:
         prompt = f"""
 结合历史对话回答用户问题，基于下面用户选中的知识库文档：
 1. 只能使用提供的文档内容，无相关内容就回复【现有学生制度中暂无相关规定】，禁止编造
- 2. 只输出标准 JSON：{{"answer":"回答", "citationChunkIds":["上下文中的chunkId"]}}
-3. citationChunkIds 只能选择参考文档中真实出现的 chunkId；无法支持时返回空数组和拒答 answer
-4. 不要自行填写文件名或页码，系统会根据 citationChunkIds 补全来源
-   本轮唯一允许的 citationChunkIds 白名单为：{json.dumps([str((item.get('metadata') or {}).get('chunkId')) for item in state.get('context_chunks') or [] if (item.get('metadata') or {}).get('chunkId')], ensure_ascii=False)}
+ 2. 只输出标准 JSON：{{"answer":"回答", "citationRefs":["E1"]}}
+3. citationRefs 只能选择本轮参考文档中显示的完整 evidenceRef；无法支持时返回空数组和拒答 answer
+4. 不要输出 chunkId、页码、文件名或其他替代值；服务端会安全映射 citationRefs
+   本轮唯一允许的 citationRefs 白名单为：{json.dumps(sorted((state.get('evidence_ref_map') or {}).keys()), ensure_ascii=False)}
 5. 语言简洁，承接上文语义
 6. 逐项核对问题对象、类别、参赛/获奖状态、级别、时间和身份等限定条件；
    只有正文明确适用的规则才能回答。相似关键词或不同类别条款不能互相替代。
@@ -641,9 +667,8 @@ def generate_reply(state: AgentState) -> AgentState:
         state["failure_reason"] = "generation_model_error"
         return state
     structured = _extract_structured_answer(raw_answer)
-    if not (isinstance(structured, dict) and isinstance(structured.get("answer"), str)
-            and isinstance(structured.get("citationChunkIds"), list)
-            and all(isinstance(item, str) for item in structured["citationChunkIds"])):
+    citation_kind, citation_values = _structured_citation_values(structured)
+    if citation_kind is None:
         # Bounded repair only asks the model to preserve the same answer and
         # choose IDs from the same context. It never invents or widens IDs.
         try:
@@ -653,17 +678,23 @@ def generate_reply(state: AgentState) -> AgentState:
             if isinstance(repaired_structured, dict):
                 structured = repaired_structured
                 raw_answer = repaired_text
+                citation_kind, citation_values = _structured_citation_values(structured)
         except Exception:
             pass
-    if isinstance(structured, dict) and isinstance(structured.get("answer"), str) \
-            and isinstance(structured.get("citationChunkIds"), list) \
-            and all(isinstance(item, str) for item in structured["citationChunkIds"]):
-        allowed_ids = {
-            str((item.get("metadata") or {}).get("chunkId"))
-            for item in state.get("context_chunks") or []
-            if (item.get("metadata") or {}).get("chunkId")
-        }
-        invalid_ids = [item for item in structured["citationChunkIds"] if item not in allowed_ids]
+    if citation_kind is not None:
+        allowed_ids = {str((item.get("metadata") or {}).get("chunkId"))
+                       for item in state.get("context_chunks") or []
+                       if (item.get("metadata") or {}).get("chunkId")}
+        ref_map = state.get("evidence_ref_map") or assign_evidence_refs(state.get("context_chunks") or [])
+        state["evidence_ref_map"] = ref_map
+        if citation_kind == "refs":
+            mapped_ids, ref_status = resolve_evidence_refs(citation_values, ref_map)
+            invalid_ids = [] if ref_status == "ok" else citation_values
+            if ref_status != "ok":
+                mapped_ids = list(citation_values)
+        else:
+            mapped_ids, ref_status = list(citation_values), "legacy_ids"
+            invalid_ids = [item for item in citation_values if item not in allowed_ids]
         # One bounded, schema-constrained repair is allowed for a model that
         # returned a well-formed object but copied a page label or truncated
         # ID.  The repair must choose an exact ID from this request-local
@@ -671,20 +702,23 @@ def generate_reply(state: AgentState) -> AgentState:
         if invalid_ids and state.get("need_retrieval") and generation_model is not llm:
             try:
                 repaired = generation_model.invoke(
-                    prompt + "\n上一轮 citationChunkIds 无效。请保留 answer 原意，只能从以下完整白名单逐字复制引用 ID："
-                    + json.dumps(sorted(allowed_ids), ensure_ascii=False)
+                    prompt + "\n上一轮 citationRefs 无效。请保留 answer 原意，只能从以下完整白名单逐字复制 evidenceRef："
+                    + json.dumps(sorted(ref_map), ensure_ascii=False)
                 )
                 repaired_structured = _extract_structured_answer(_response_text(repaired).strip())
                 if (isinstance(repaired_structured, dict)
                         and isinstance(repaired_structured.get("answer"), str)
-                        and isinstance(repaired_structured.get("citationChunkIds"), list)
-                        and all(isinstance(item, str) and item in allowed_ids
-                                for item in repaired_structured["citationChunkIds"])):
+                        and isinstance(repaired_structured.get("citationRefs"), list)
+                        and all(isinstance(item, str) and item in ref_map
+                                for item in repaired_structured["citationRefs"])):
                     structured = repaired_structured
+                    citation_kind, citation_values = _structured_citation_values(structured)
+                    mapped_ids, ref_status = resolve_evidence_refs(citation_values, ref_map)
             except Exception:
                 pass
         state["final_answer"] = structured["answer"].strip()
-        state["answer_citation_ids"] = structured["citationChunkIds"]
+        state["answer_citation_refs"] = list(citation_values)
+        state["answer_citation_ids"] = mapped_ids
         state["answer_status"] = "structured"
         if state.get("subquestion_judgments"):
             statuses = [item["supported"] for item in state["subquestion_judgments"]]
@@ -712,7 +746,7 @@ def generate_reply(state: AgentState) -> AgentState:
             state["failure_reason"] = "generation_json_invalid"
         elif not isinstance(parsed.get("answer"), str):
             state["failure_reason"] = "generation_answer_missing"
-        elif not isinstance(parsed.get("citationChunkIds"), list):
+        elif not isinstance(parsed.get("citationRefs", parsed.get("citationChunkIds")), list):
             state["failure_reason"] = "generation_citation_missing"
         else:
             state["failure_reason"] = "generation_json_invalid"
@@ -857,6 +891,8 @@ def run_agent_state(
         "citation_status": None,
         "answer_citation_status": None,
         "answer_citation_ids": None,
+        "answer_citation_refs": None,
+        "evidence_ref_map": {},
         "answer_status": None,
         "clarification_question": None,
         "evidence_guard": None,

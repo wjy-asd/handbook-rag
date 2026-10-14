@@ -204,6 +204,20 @@ class AgentGraphReliabilityTests(unittest.TestCase):
         self.assertEqual(state["answer_status"], "structured")
         self.assertEqual(state["answer_citation_status"], "verified_provenance_only")
 
+    def test_short_evidence_ref_maps_to_full_chunk_id(self):
+        agent_graph.llm = FakeLLM([
+            '{"need_retrieval":true,"rewrite_query":"竞赛类别"}',
+            '{"enough":true,"new_query":""}',
+            '{"answer":"该项目属于学科竞赛类别。","citationRefs":["E1"]}',
+        ])
+
+        state = agent_graph.run_agent_state("这个项目属于什么类型的竞赛？", max_retrieval_attempts=1)
+
+        self.assertEqual(state["evidence_ref_map"]["E1"], "chunk-test")
+        self.assertEqual(state["answer_citation_refs"], ["E1"])
+        self.assertEqual(state["answer_citation_ids"], ["chunk-test"])
+        self.assertEqual(state["answer_citation_status"], "verified_provenance_only")
+
     def test_clarification_nonanswer_preserves_previous_information_need(self):
         agent_graph.llm = FakeLLM([
             '{"enough":true,"new_query":""}',
@@ -354,7 +368,7 @@ class AgentGraphReliabilityTests(unittest.TestCase):
     def test_generation_schema_requires_answer_and_citation_fields(self):
         self.assertEqual(
             agent_graph.GENERATION_SCHEMA["required"],
-            ["answer", "citationChunkIds"],
+            ["answer", "citationRefs"],
         )
         self.assertFalse(agent_graph.GENERATION_SCHEMA["additionalProperties"])
 
