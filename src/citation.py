@@ -27,6 +27,14 @@ def build_citations(chunks: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
         content = str(chunk.get("content") or "").strip()
         citation["evidenceText"] = content[:1200]
         citation["exactQuote"] = citation["evidenceText"]
+        heading = str(metadata.get("heading") or metadata.get("title") or "").strip()
+        normalized_content = re.sub(r"\s+", "", content)
+        normalized_heading = re.sub(r"\s+", "", heading)
+        # A heading can navigate to evidence but cannot by itself support a
+        # concrete fact. Keep it visible and label its semantic role.
+        citation["evidenceRole"] = "navigation" if (
+            normalized_heading and normalized_content == normalized_heading
+        ) else "content"
         file_type = str(metadata.get("fileType") or "pdf").lower()
         citation["previewType"] = "pdf_page" if file_type == "pdf" else "text"
         citation["sourceLocator"] = {

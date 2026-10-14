@@ -9,6 +9,7 @@ import os
 import json
 import io
 import tempfile
+import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from uuid import uuid4
@@ -29,7 +30,7 @@ except ImportError:
 
 class ChatRequest(BaseModel):
     query: str = Field(min_length=1, max_length=4000)
-    chat_history: List[Dict[str, Any]] = Field(default_factory=list)
+    chat_history: Optional[List[Dict[str, Any]]] = None
     max_retrieval_attempts: int = Field(default=2, ge=1, le=5)
     strategy: str = Field(default="vector_only")
     document_ids: List[str] = Field(default_factory=list)
@@ -51,8 +52,9 @@ def create_app(manager: Optional[DocumentManager] = None):
         root=os.getenv("RAG_SERVICE_ROOT", "artifacts/service_v2"),
         max_pages=int(os.getenv("RAG_MAX_PAGES_PER_UPLOAD", "3")),
     )
-    app = FastAPI(title="Student Handbook RAG", version="0.1.0")
+    app = FastAPI(title="Local Multi-Document RAG", version="0.1.0")
     sessions_path = service.root / "conversations.json"
+    sessions_lock = threading.Lock()
 
     def load_sessions():
         if not sessions_path.exists():
@@ -124,13 +126,14 @@ def create_app(manager: Optional[DocumentManager] = None):
         if not request.document_ids:
             raise HTTPException(status_code=400, detail="请先选择至少一个 Ready 文档")
         try:
-            configure_retriever(service.retriever(request.strategy, request.document_ids or None))
+            backend = service.retriever(request.strategy, request.document_ids or None)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        sessions = load_sessions()
+        with sessions_lock:
+            sessions = load_sessions()
         session_id = request.session_id or str(uuid4())
-        history = request.chat_history or sessions.get(session_id, {}).get("messages", [])
-        state = run_agent_state(request.query, history, request.max_retrieval_attempts)
+        history = request.chat_history if request.chat_history is not None else sessions.get(session_id, {}).get("messages", [])
+        state = run_agent_state(request.query, history, request.max_retrieval_attempts, backend)
         candidate_sources = state.get("citations") or []
         supporting_ids = set(state.get("answer_citation_ids") or [])
         supporting_sources = [item for item in candidate_sources
@@ -140,7 +143,8 @@ def create_app(manager: Optional[DocumentManager] = None):
             {"role": "assistant", "content": state["final_answer"], "citations": supporting_sources},
         ]
         sessions[session_id] = {"sessionId": session_id, "documentIds": request.document_ids, "messages": messages}
-        save_sessions(sessions)
+        with sessions_lock:
+            save_sessions(sessions)
         return {
             "requestId": x_request_id or str(uuid4()),
             "sessionId": session_id,

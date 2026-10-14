@@ -5,7 +5,7 @@ LangGraph Agent 智能体
 ✅ 使用本机已存在模型：qwen2.5:7b-instruct-q4_K_M + bge-m3:latest
 ✅ 修复：上下文记忆生效 + 实时星期准确获取 + JSON容错
 """
-from typing import TypedDict, List, Optional
+from typing import Any, TypedDict, List, Optional
 from langgraph.graph import StateGraph, END
 from langchain_ollama import ChatOllama
 import json
@@ -23,7 +23,7 @@ EMBED_MODEL = "bge-m3:latest"
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
 DEFAULT_MAX_RETRIEVAL_ATTEMPTS = 2
 
-NO_ANSWER_MESSAGE = "现有学生制度中暂无足够资料回答该问题。"
+NO_ANSWER_MESSAGE = "当前选定文档中暂无足够资料回答该问题。"
 DECISION_FAILURE_MESSAGE = "暂时无法可靠判断该问题的检索范围，请稍后重试。"
 RETRIEVAL_FAILURE_MESSAGE = "知识库检索服务暂时不可用，请稍后重试。"
 EVIDENCE_DECISION_FAILURE_MESSAGE = "暂时无法可靠判断检索证据是否足够，请稍后重试。"
@@ -62,6 +62,7 @@ class AgentState(TypedDict):
     answer_status: Optional[str]
     evidence_guard: Optional[str]
     subquestion_judgments: Optional[List[dict]]
+    retriever_backend: Optional[Any]
 
 
 def get_weekday() -> str:
@@ -176,7 +177,7 @@ def judge_intent(state: AgentState) -> AgentState:
 2. 冒号、引号全部使用英文半角
 固定格式：{"need_retrieval": true/false, "rewrite_query": "优化后的检索词"}
 规则：
-1. 结合历史对话理解用户指代，如果上文在聊奖学金，用户只问“挂科还能拿吗”，识别为【挂科是否可以申请奖学金】
+1. 结合历史对话理解用户指代；如果上文正在讨论某个申请流程，用户只问“还需要哪些材料”，应识别为对该流程材料要求的追问
 2. 问题属于华商制度相关 → need_retrieval=true，提炼精准检索词
 3. 无关问题（闲聊、时间、天气、编程等）→ need_retrieval=false，rewrite_query填空字符串
 """
@@ -192,7 +193,9 @@ def judge_intent(state: AgentState) -> AgentState:
     if not isinstance(rewrite_query, str):
         return _set_failure(state, "intent_decision_invalid", DECISION_FAILURE_MESSAGE)
     state["need_retrieval"] = res["need_retrieval"]
-    state["retrieve_query"] = rewrite_query
+    # Rewrite is an optimization, not a prerequisite. Empty output preserves
+    # the user's original query instead of causing an empty retrieval.
+    state["retrieve_query"] = rewrite_query.strip() or state["query"]
     if not state["need_retrieval"] and not _safe_non_retrieval_query(state["query"]):
         # A model's false negative must not turn an arbitrary factual question
         # into an unsupported free-form answer.
@@ -213,8 +216,9 @@ def retrieve_docs(state: AgentState) -> AgentState:
     state["retrieval_retries"] = max(0, state["retrieval_attempts"] - 1)
     try:
         text = state["retrieve_query"]
-        if retriever_backend is not None:
-            chunks = retriever_backend.retrieve(text, top_k=4)
+        backend = state.get("retriever_backend") or retriever_backend
+        if backend is not None:
+            chunks = backend.retrieve(text, top_k=4)
         else:
             if embedding_client is None:
                 embedding_client = OllamaEmbedding(model_name=EMBED_MODEL)
@@ -253,6 +257,8 @@ def judge_enough(state: AgentState) -> AgentState:
    enough=false；此时 new_query 必须是具体、可检索的新查询词。
 6. 例如用户问“考试主要想检查学生哪些方面？”，候选若写明“检查与评价学生对
    教学内容的掌握程度以及应用与创新能力”，这属于直接语义支持，必须 enough=true。
+7. 只有标题、目录或章节名称是导航信息，不能单独支持具体事实、数字、日期、条件或流程；
+   需要继续使用同一父子结构中的正文证据，否则返回 enough=false。
 """
     msg = prompt + f"\n【历史对话】：{history_text}\n【用户当前问题】：{state['query']}\n【已有文档】：{chunk_text}"
     try:
@@ -538,6 +544,7 @@ def run_agent_state(
         user_query: str,
         chat_history: List[dict] = None,
         max_retrieval_attempts: int = DEFAULT_MAX_RETRIEVAL_ATTEMPTS,
+        retriever_backend_override: Any = None,
 ):
     if chat_history is None:
         chat_history = []
@@ -560,6 +567,7 @@ def run_agent_state(
         "answer_status": None,
         "evidence_guard": None,
         "subquestion_judgments": None,
+        "retriever_backend": retriever_backend_override,
     }
     return agent_app.invoke(init_state)
 

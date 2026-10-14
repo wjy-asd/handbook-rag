@@ -49,6 +49,21 @@ class FakeRetriever:
         return self.chunks
 
 
+class FakeBackend:
+    def __init__(self, chunk_id, content):
+        self.chunk_id = chunk_id
+        self.content = content
+        self.calls = []
+
+    def retrieve(self, query, top_k=4):
+        self.calls.append(query)
+        return [{
+            "content": self.content,
+            "metadata": {"documentId": self.chunk_id.split(":")[0], "chunkId": self.chunk_id,
+                         "fileName": "synthetic.txt", "source": "synthetic.txt", "pageStart": 1, "pageEnd": 1},
+        }]
+
+
 class AgentGraphReliabilityTests(unittest.TestCase):
     def setUp(self):
         self.old_llm = agent_graph.llm
@@ -95,6 +110,37 @@ class AgentGraphReliabilityTests(unittest.TestCase):
         self.assertEqual(answer, "找到答案。[chunkId=chunk-test]")
         self.assertEqual(self.retriever.calls, 2)
         self.assertEqual(self.embedding.queries, ["转专业", "转专业申请条件和流程"])
+
+    def test_empty_rewrite_falls_back_to_original_query(self):
+        llm = FakeLLM([
+            '{"need_retrieval": true, "rewrite_query": ""}',
+            '{"enough": false, "new_query": "合同签订日期"}',
+        ])
+        agent_graph.llm = llm
+
+        state = agent_graph.run_agent_state("合同签订日期是什么？", max_retrieval_attempts=1)
+
+        self.assertEqual(state["failure_reason"], "evidence_insufficient")
+        self.assertEqual(self.embedding.queries, ["合同签订日期是什么？"])
+
+    def test_request_local_backend_does_not_use_shared_retriever(self):
+        backend_a = FakeBackend("doc-a:chunk", "Alpha 规定为蓝色窗口。")
+        backend_b = FakeBackend("doc-b:chunk", "Beta 规定为绿色窗口。")
+        agent_graph.configure_retriever(backend_b)
+        agent_graph.llm = FakeLLM([
+            '{"need_retrieval": true, "rewrite_query": "窗口颜色"}',
+            '{"enough": true, "new_query": ""}',
+            '{"answer":"Alpha 为蓝色窗口。", "citationChunkIds":["doc-a:chunk"]}',
+            '{"need_retrieval": true, "rewrite_query": "窗口颜色"}',
+            '{"enough": true, "new_query": ""}',
+            '{"answer":"Beta 为绿色窗口。", "citationChunkIds":["doc-b:chunk"]}',
+        ])
+
+        first = agent_graph.run_agent_state("窗口颜色是什么？", retriever_backend_override=backend_a)
+        second = agent_graph.run_agent_state("窗口颜色是什么？", retriever_backend_override=backend_b)
+
+        self.assertEqual(first["citations"][0]["documentId"], "doc-a")
+        self.assertEqual(second["citations"][0]["documentId"], "doc-b")
 
     def test_max_attempts_returns_refusal_without_third_retrieval(self):
         llm = FakeLLM([
