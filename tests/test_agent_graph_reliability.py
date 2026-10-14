@@ -271,6 +271,46 @@ class AgentGraphReliabilityTests(unittest.TestCase):
         self.assertEqual(answer, agent_graph.CITATION_FAILURE_MESSAGE)
         self.assertEqual(len(llm.calls), 2)
 
+    def test_multi_question_answers_supported_part_and_marks_unknown_part(self):
+        llm = FakeLLM([
+            '{"need_retrieval": true, "rewrite_query": "宿舍关门时间 特殊安排"}',
+            '{"enough": true, "new_query": ""}',
+            '[{"question":"宿舍几点关门","supported":true,"citationChunkIds":["chunk-test"],"reason":"原文写明23:30"},{"question":"明天是否提前关闭","supported":false,"citationChunkIds":[],"reason":"没有明日安排"}]',
+            '{"answer":"宿舍通常23:30关门。现有文档没有足够资料回答明天是否提前关闭。","citationChunkIds":["chunk-test"]}',
+        ])
+        agent_graph.llm = llm
+
+        state = agent_graph.run_agent_state("宿舍几点关门？明天是否提前关闭？", max_retrieval_attempts=1)
+
+        self.assertEqual(state["answer_status"], "partially_answered")
+        self.assertEqual(state["answer_citation_status"], "verified_provenance_only")
+        self.assertEqual(len(state["subquestion_judgments"]), 2)
+        self.assertEqual(state["subquestion_judgments"][1]["supported"], False)
+
+    def test_multi_question_invalid_coverage_fails_closed(self):
+        agent_graph.llm = FakeLLM([
+            '{"need_retrieval": true, "rewrite_query": "宿舍"}',
+            '{"enough": true, "new_query": ""}',
+            'not a JSON list',
+        ])
+
+        state = agent_graph.run_agent_state("宿舍几点关门？明天是否提前关闭？", max_retrieval_attempts=1)
+
+        self.assertEqual(state["failure_reason"], "evidence_decision_invalid")
+        self.assertEqual(state["final_answer"], agent_graph.EVIDENCE_DECISION_FAILURE_MESSAGE)
+
+    def test_multi_question_invalid_subquestion_id_is_downgraded(self):
+        agent_graph.llm = FakeLLM([
+            '{"need_retrieval": true, "rewrite_query": "宿舍"}',
+            '{"enough": true, "new_query": ""}',
+            '[{"question":"宿舍几点关门","supported":true,"citationChunkIds":["not-in-context"],"reason":"错误引用"},{"question":"明天是否提前关闭","supported":false,"citationChunkIds":[],"reason":"无证据"}]',
+        ])
+
+        state = agent_graph.run_agent_state("宿舍几点关门？明天是否提前关闭？", max_retrieval_attempts=1)
+
+        self.assertEqual(state["failure_reason"], "evidence_insufficient")
+        self.assertTrue(all(not item["supported"] for item in state["subquestion_judgments"]))
+
 
 if __name__ == "__main__":
     unittest.main()

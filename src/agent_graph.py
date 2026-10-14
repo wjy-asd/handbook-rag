@@ -61,6 +61,7 @@ class AgentState(TypedDict):
     answer_citation_ids: Optional[List[str]]
     answer_status: Optional[str]
     evidence_guard: Optional[str]
+    subquestion_judgments: Optional[List[dict]]
 
 
 def get_weekday() -> str:
@@ -139,6 +140,23 @@ def _missing_scope_qualifier(query: str, chunks: List[dict]) -> bool:
     evidence = "\n".join(str(item.get("content") or "") for item in chunks)
     qualifiers = ("我", "个人", "这学期", "今天", "明天", "本周", "下周", "今年", "名额", "名单")
     return any(qualifier in text and qualifier not in evidence for qualifier in qualifiers)
+
+
+def _split_subquestions(query: str) -> List[str]:
+    """Split explicit multi-question input without trying to infer answers."""
+    parts = [part.strip(" ，,\t\r\n") for part in re.split(r"[？?!！;；]", query or "")]
+    return [part for part in parts if part]
+
+
+def _extract_json_list(text: str):
+    """Parse a JSON list from a bounded model response."""
+    match = re.search(r"\[.*\]", text or "", re.S)
+    if not match:
+        return None
+    try:
+        return json.loads(match.group())
+    except Exception:
+        return None
 
 
 def judge_intent(state: AgentState) -> AgentState:
@@ -245,7 +263,66 @@ def judge_enough(state: AgentState) -> AgentState:
     if not isinstance(res, dict) or not isinstance(res.get("enough"), bool):
         return _set_failure(state, "evidence_decision_invalid", EVIDENCE_DECISION_FAILURE_MESSAGE)
     state["info_enough"] = res["enough"]
-    scope_guard = state["info_enough"] and _missing_scope_qualifier(
+
+    # A multi-part question must not be treated as all-or-nothing.  Ask for a
+    # bounded, structured coverage decision against the same retrieved context.
+    # This keeps the existing retrieval loop and citation validator intact,
+    # while allowing generation to state which parts remain unknown.
+    subquestions = _split_subquestions(state.get("query", ""))
+    if len(subquestions) > 1:
+        coverage_prompt = f"""
+你是证据覆盖审查器。只根据下方候选文档，逐一判断每个子问题是否有直接、充分的证据。
+只输出标准 JSON 数组，不要输出解释：
+[{{"question":"原子问题","supported":true,"citationChunkIds":["上下文中的chunkId"],"reason":"简短依据"}}]
+规则：supported=true 只能表示候选原文明确支持该子问题；没有当前日期、个人记录、名额、名单等信息时必须为 false。
+不能因为主题相似、关键词重合或另一个子问题有答案而放行。citationChunkIds 必须属于候选上下文。
+子问题：{json.dumps(subquestions, ensure_ascii=False)}
+候选文档：{chunk_text}
+"""
+        try:
+            coverage_resp = llm.invoke(coverage_prompt)
+            coverage = _extract_json_list(coverage_resp.content.strip())
+        except Exception:
+            return _set_failure(state, "evidence_model_error", EVIDENCE_DECISION_FAILURE_MESSAGE)
+        if not isinstance(coverage, list) or not coverage or len(coverage) > len(subquestions):
+            return _set_failure(state, "evidence_decision_invalid", EVIDENCE_DECISION_FAILURE_MESSAGE)
+        normalized = []
+        valid_ids = {str(c.get("metadata", {}).get("chunkId", c.get("chunkId", "")))
+                     for c in state.get("context_chunks") or []}
+        for index, item in enumerate(coverage):
+            if not isinstance(item, dict) or not isinstance(item.get("supported"), bool):
+                return _set_failure(state, "evidence_decision_invalid", EVIDENCE_DECISION_FAILURE_MESSAGE)
+            ids = item.get("citationChunkIds", [])
+            if not isinstance(ids, list) or not all(isinstance(cid, str) and cid in valid_ids for cid in ids):
+                # Never accept a citation outside the current context.  Keep
+                # the rest of a partial request usable, but downgrade this
+                # subquestion to unknown instead of leaking an invalid source.
+                item = dict(item)
+                item["supported"] = False
+                ids = []
+                item["reason"] = "子问题引用不属于当前上下文，未接受为有依据答案"
+            normalized.append({
+                "question": subquestions[index],
+                "supported": item["supported"],
+                "citationChunkIds": ids,
+                "reason": str(item.get("reason", "")),
+            })
+        # A truncated model response must never turn an omitted subquestion
+        # into a supported claim.  Preserve safe supported entries and mark
+        # every missing tail item unknown so generation can answer partially.
+        for index in range(len(normalized), len(subquestions)):
+            normalized.append({
+                "question": subquestions[index],
+                "supported": False,
+                "citationChunkIds": [],
+                "reason": "证据覆盖判断输出不完整，未接受为有依据答案",
+            })
+        state["subquestion_judgments"] = normalized
+        state["info_enough"] = any(item["supported"] for item in normalized)
+    # For a multi-part request, qualifier checks belong to each subquestion;
+    # applying them to the whole request would incorrectly discard a valid
+    # answer for the supported part.
+    scope_guard = (not state.get("subquestion_judgments")) and state["info_enough"] and _missing_scope_qualifier(
             state.get("query", ""), state.get("context_chunks") or [])
     if scope_guard:
         # General policy text cannot establish a current schedule, personal
@@ -260,6 +337,12 @@ def judge_enough(state: AgentState) -> AgentState:
         state["evidence_guard"] = "direct_phrase_recovery"
     if not state["info_enough"]:
         new_query = res.get("new_query")
+        if state.get("subquestion_judgments") and not any(
+                item.get("supported") for item in state["subquestion_judgments"]):
+            # No subquestion has accepted evidence.  An empty rewrite is not
+            # a malformed decision here; keep the original query for the
+            # bounded retry, then fail as evidence_insufficient at the limit.
+            new_query = state.get("query", "")
         if scope_guard and (not isinstance(new_query, str) or not new_query.strip()):
             new_query = state.get("query", "")
         if not isinstance(new_query, str) or not new_query.strip():
@@ -292,6 +375,13 @@ def generate_reply(state: AgentState) -> AgentState:
             # text so small local models do not copy the page label into the ID.
             chunk_list.append(f"【chunkId={chunk_id}】（{location}）{item['content']}")
         context = "\n".join(chunk_list)
+        partial_guidance = ""
+        if state.get("subquestion_judgments"):
+            partial_guidance = f"""
+这是一个多子问题请求。覆盖判断如下：
+{json.dumps(state['subquestion_judgments'], ensure_ascii=False)}
+对 supported=true 的部分回答；对 supported=false 的部分明确写“现有文档没有足够资料回答这一部分”，不能猜测、补全或用相似规则替代。每个已回答部分只引用真正支持它的 chunkId。
+"""
         prompt = f"""
 结合历史对话回答用户问题，基于下面用户选中的知识库文档：
 1. 只能使用提供的文档内容，无相关内容就回复【现有学生制度中暂无相关规定】，禁止编造
@@ -299,6 +389,7 @@ def generate_reply(state: AgentState) -> AgentState:
 3. citationChunkIds 只能选择参考文档中真实出现的 chunkId；无法支持时返回空数组和拒答 answer
 4. 不要自行填写文件名或页码，系统会根据 citationChunkIds 补全来源
 5. 语言简洁，承接上文语义
+{partial_guidance}
 历史对话：{history_text}
 用户问题：{state['query']}
 参考文档：{context}
@@ -318,6 +409,20 @@ def generate_reply(state: AgentState) -> AgentState:
         state["final_answer"] = structured["answer"].strip()
         state["answer_citation_ids"] = structured["citationChunkIds"]
         state["answer_status"] = "structured"
+        if state.get("subquestion_judgments"):
+            statuses = [item["supported"] for item in state["subquestion_judgments"]]
+            if any(statuses) and not all(statuses):
+                # Do not rely on a local model to remember the unknown clause.
+                # Add only the conservative, machine-judged limitation; never
+                # add an answer or citation for the unsupported part.
+                unsupported = [item["question"] for item in state["subquestion_judgments"]
+                               if not item["supported"]]
+                if unsupported and not any(token in state["final_answer"]
+                                           for token in ("没有足够资料", "无法回答", "暂无资料")):
+                    state["final_answer"] += "\n\n" + "\n".join(
+                        f"对于“{question}”，现有文档没有足够资料回答这一部分。"
+                        for question in unsupported)
+                state["answer_status"] = "partially_answered"
     else:
         state["final_answer"] = raw_answer
         state["answer_status"] = "text_fallback"
@@ -454,6 +559,7 @@ def run_agent_state(
         "answer_citation_ids": None,
         "answer_status": None,
         "evidence_guard": None,
+        "subquestion_judgments": None,
     }
     return agent_app.invoke(init_state)
 
