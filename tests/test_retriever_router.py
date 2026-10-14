@@ -20,8 +20,19 @@ class RetrieverRouterTests(unittest.TestCase):
 
     def test_reranker_mode_preserves_explicit_candidate_pipeline(self):
         reranker = CallableReranker(lambda query, content: 1.0 if content == "high" else 0.0)
-        router = RetrieverRouter(self.vector, self.hybrid, reranker, mode="hybrid_reranker")
+        router = RetrieverRouter(self.vector, self.hybrid, reranker, mode="hybrid_reranker", candidate_k=12)
         self.assertEqual(router.retrieve("q", top_k=1)[0]["chunkId"], "h2")
+
+    def test_reranker_uses_wider_candidate_pool_than_final_top_k(self):
+        seen = []
+        def hybrid(query, top_k):
+            seen.append(top_k)
+            return [{"chunkId": f"h{i}", "content": str(i)} for i in range(top_k)]
+        reranker = CallableReranker(lambda query, content: float(content))
+        router = RetrieverRouter(self.vector, hybrid, reranker, mode="hybrid_reranker", candidate_k=12)
+        result = router.retrieve("q", top_k=3)
+        self.assertEqual(seen, [12])
+        self.assertEqual([item["chunkId"] for item in result], ["h11", "h10", "h9"])
 
     def test_missing_backend_is_rejected(self):
         with self.assertRaises(RetrieverModeError):

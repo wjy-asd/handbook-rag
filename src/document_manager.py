@@ -22,6 +22,7 @@ from src.document_ingestion import build_page_aware_chunks
 from src.parser import smart_parse_pdf_pages
 from src.retriever_router import V2VectorRetriever
 from src.retriever_router import RetrieverRouter
+from src.reranker import SentenceTransformersReranker, RerankerError
 from src.retrieval import BM25Retriever, HybridRetriever
 from src.vector_store_v2 import ChromaV2Store
 
@@ -377,4 +378,23 @@ class DocumentManager:
                 chunks.extend(json.loads(chunk_file.read_text(encoding="utf-8")))
         bm25 = BM25Retriever(chunks)
         hybrid = HybridRetriever(bm25, lambda query, top_k: vector.retrieve(query, top_k, selected))
-        return RetrieverRouter(lambda query, top_k: vector.retrieve(query, top_k, selected), hybrid.retrieve, mode=mode)
+        reranker = None
+        candidate_k = int(os.getenv("RAG_RERANKER_CANDIDATE_K", "12"))
+        if mode in {"hybrid_reranker", "hybrid_rerank"}:
+            model_name = os.getenv("RAG_RERANKER_MODEL", "").strip()
+            if not model_name:
+                raise RerankerError(
+                    "hybrid_reranker 已显式启用，但未设置 RAG_RERANKER_MODEL；未回退到 Hybrid"
+                )
+            reranker = SentenceTransformersReranker(
+                model_name,
+                device=os.getenv("RAG_RERANKER_DEVICE") or None,
+                max_length=int(os.getenv("RAG_RERANKER_MAX_LENGTH", "512")),
+            )
+        return RetrieverRouter(
+            lambda query, top_k: vector.retrieve(query, top_k, selected),
+            hybrid.retrieve,
+            reranker=reranker,
+            mode=mode,
+            candidate_k=candidate_k,
+        )

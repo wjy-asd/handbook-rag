@@ -107,6 +107,43 @@ class Qwen3TransformersReranker:
         return float(probability)
 
 
+class SentenceTransformersReranker:
+    """Lazy local CrossEncoder adapter with strict numeric validation.
+
+    Loading is opt-in because model weights are intentionally not part of the
+    normal API/OCR environment.  The adapter never falls back to lexical or
+    generation scores.
+    """
+
+    def __init__(self, model_name: str, device: str = None, max_length: int = 512):
+        try:
+            from sentence_transformers import CrossEncoder
+        except ImportError as exc:
+            raise RerankerError(
+                "SentenceTransformers CrossEncoder requires the isolated reranker environment"
+            ) from exc
+        self.model_name = model_name
+        self.device = device
+        self.max_length = max_length
+        try:
+            kwargs = {"max_length": max_length}
+            if device:
+                kwargs["device"] = device
+            self.model = CrossEncoder(model_name, **kwargs)
+        except Exception as exc:
+            raise RerankerError(f"无法加载 CrossEncoder reranker: {exc}") from exc
+
+    def score(self, query: str, content: str, metadata: Dict[str, Any]) -> float:
+        try:
+            value = self.model.predict([(query, content)], show_progress_bar=False)
+            score = float(value[0])
+        except Exception as exc:
+            raise RerankerError(f"CrossEncoder 推理失败: {exc}") from exc
+        if not (score == score and score not in (float("inf"), float("-inf"))):
+            raise RerankerError("CrossEncoder 返回 NaN/Inf")
+        return score
+
+
 class OllamaReranker:
     """Strict Ollama adapter; never converts a generation into a score silently."""
     def __init__(self, model_name: str = "sam860/qwen3-reranker:0.6b-Q8_0",

@@ -35,10 +35,12 @@ class V2VectorRetriever:
 
 
 class RetrieverRouter:
-    def __init__(self, vector_retrieve: Callable, hybrid_retrieve: Callable = None, reranker=None, mode: str = "vector"):
+    def __init__(self, vector_retrieve: Callable, hybrid_retrieve: Callable = None,
+                 reranker=None, mode: str = "vector", candidate_k: int = 12):
         self.vector_retrieve = vector_retrieve
         self.hybrid_retrieve = hybrid_retrieve
         self.reranker = reranker
+        self.candidate_k = max(1, int(candidate_k))
         self.set_mode(mode)
 
     def set_mode(self, mode: str) -> None:
@@ -55,7 +57,8 @@ class RetrieverRouter:
     def retrieve(self, query: str, top_k: int = 5) -> List[Dict[str, Any]]:
         if self.mode == "vector":
             return list(self.vector_retrieve(query, top_k))
-        candidates = list(self.hybrid_retrieve(query, top_k))
+        candidate_k = self.candidate_k if self.mode == "hybrid_reranker" else top_k
+        candidates = list(self.hybrid_retrieve(query, candidate_k))
         if self.mode == "hybrid_reranker":
             return rerank(query, candidates, self.reranker or IdentityReranker(), top_k=top_k)
         return candidates[:top_k]

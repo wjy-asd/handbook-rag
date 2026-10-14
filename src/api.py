@@ -16,6 +16,7 @@ from uuid import uuid4
 
 from src.agent_graph import run_agent_state, configure_retriever
 from src.document_manager import DocumentManager
+from src.reranker import RerankerError
 from pydantic import BaseModel, Field
 
 try:
@@ -127,7 +128,7 @@ def create_app(manager: Optional[DocumentManager] = None):
             raise HTTPException(status_code=400, detail="请先选择至少一个 Ready 文档")
         try:
             backend = service.retriever(request.strategy, request.document_ids or None)
-        except ValueError as exc:
+        except (ValueError, RerankerError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         with sessions_lock:
             sessions = load_sessions()
@@ -173,7 +174,7 @@ def create_app(manager: Optional[DocumentManager] = None):
         try:
             backend = service.retriever(request.strategy, request.document_ids or None)
             return {"results": backend.retrieve(request.query, request.top_k), "strategy": request.strategy}
-        except ValueError as exc:
+        except (ValueError, RerankerError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/documents")
