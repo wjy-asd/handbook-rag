@@ -390,6 +390,8 @@ class DocumentManager:
                 model_name,
                 device=os.getenv("RAG_RERANKER_DEVICE") or None,
                 max_length=int(os.getenv("RAG_RERANKER_MAX_LENGTH", "512")),
+                local_files_only=os.getenv("RAG_RERANKER_LOCAL_FILES_ONLY", "0").lower()
+                in {"1", "true", "yes", "on"},
             )
         return RetrieverRouter(
             lambda query, top_k: vector.retrieve(query, top_k, selected),

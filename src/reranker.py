@@ -7,7 +7,11 @@ import re
 import time
 import os
 
-import requests
+try:
+    import requests
+except ImportError:  # Optional for the local Transformers-only environment.
+    requests = None
+
 
 
 class Reranker(Protocol):
@@ -115,7 +119,8 @@ class SentenceTransformersReranker:
     generation scores.
     """
 
-    def __init__(self, model_name: str, device: str = None, max_length: int = 512):
+    def __init__(self, model_name: str, device: str = None, max_length: int = 512,
+                 local_files_only: bool = False):
         try:
             from sentence_transformers import CrossEncoder
         except ImportError as exc:
@@ -125,10 +130,13 @@ class SentenceTransformersReranker:
         self.model_name = model_name
         self.device = device
         self.max_length = max_length
+        self.local_files_only = local_files_only
         try:
             kwargs = {"max_length": max_length}
             if device:
                 kwargs["device"] = device
+            if local_files_only:
+                kwargs["local_files_only"] = True
             self.model = CrossEncoder(model_name, **kwargs)
         except Exception as exc:
             raise RerankerError(f"无法加载 CrossEncoder reranker: {exc}") from exc
@@ -154,6 +162,11 @@ class OllamaReranker:
         self.last_latency_seconds = None
 
     def score(self, query: str, content: str, metadata: Dict[str, Any]) -> float:
+        global requests
+        if requests is None:
+            import requests as requests_module
+            requests = requests_module
+
         prompt = (
             "Return only JSON: {\"score\": number}. Score relevance from 0 to 1.\n"
             f"Query: {query}\nCandidate: {content}"
