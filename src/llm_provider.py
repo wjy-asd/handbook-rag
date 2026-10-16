@@ -79,6 +79,16 @@ class DeepSeekChatModel:
                 json=payload,
                 timeout=self.timeout,
             )
+            if response.status_code == 401:
+                raise ProviderError("DeepSeek authentication_error (HTTP 401)")
+            if response.status_code == 402:
+                raise ProviderError("DeepSeek billing_or_balance_error (HTTP 402)")
+            if response.status_code == 403:
+                raise ProviderError("DeepSeek permission_error (HTTP 403)")
+            if response.status_code == 429:
+                raise ProviderError("DeepSeek rate_limit (HTTP 429)")
+            if response.status_code >= 500:
+                raise ProviderError(f"DeepSeek provider_server_error (HTTP {response.status_code})")
             response.raise_for_status()
             body = response.json()
             content = body.get("choices", [{}])[0].get("message", {}).get("content")
@@ -90,6 +100,8 @@ class DeepSeekChatModel:
                 "completion_tokens": int(usage_raw.get("completion_tokens", 0) or 0),
                 "total_tokens": int(usage_raw.get("total_tokens", 0) or 0),
             }
+        except requests.Timeout as exc:
+            raise ProviderError("DeepSeek timeout") from exc
         except requests.RequestException as exc:
             raise ProviderError(f"DeepSeek 网络或 HTTP 错误: {exc}") from exc
         except (ValueError, TypeError, IndexError, KeyError) as exc:
@@ -121,7 +133,7 @@ def provider_for_role(role: str) -> str:
 
 def make_deepseek(role: str, json_output: bool = False) -> DeepSeekChatModel:
     return DeepSeekChatModel(
-        model=os.getenv("DEEPSEEK_MODEL", "deepseek-flash"),
+        model=os.getenv("DEEPSEEK_MODEL") or os.getenv("DEEPSEEK_CHAT_MODEL", "deepseek-flash"),
         base_url=os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com"),
         timeout=float(os.getenv("DEEPSEEK_TIMEOUT_SECONDS", "60")),
         max_tokens=int(os.getenv("DEEPSEEK_MAX_TOKENS", "1200")),
