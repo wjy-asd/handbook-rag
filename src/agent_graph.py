@@ -23,6 +23,7 @@ from src.citation import (
     validate_answer_citations,
     resolve_citation_ids,
 )
+from src.llm_provider import make_deepseek, provider_for_role
 
 # ========== 模型配置（和你本地ollama list保持一致） ==========
 MODEL_NAME = "qwen2.5:7b-instruct-q4_K_M"
@@ -63,6 +64,18 @@ llm = ChatOllama(
 # their existing injection contract.
 _default_llm = llm
 _schema_generation_llm = None
+_deepseek_models = {}
+
+
+def _provider_model(role: str, use_schema: bool = False):
+    """Select a node-level provider while preserving test/client injection."""
+    provider = provider_for_role(role)
+    if provider == "local":
+        return _generation_model(use_schema) if role == "generation" else llm
+    key = (role, bool(use_schema))
+    if key not in _deepseek_models:
+        _deepseek_models[key] = make_deepseek(role, json_output=use_schema)
+    return _deepseek_models[key]
 
 
 def _generation_model(use_schema: bool = True):
@@ -529,7 +542,7 @@ def judge_intent(state: AgentState) -> AgentState:
 """
     msg = prompt + f"\n【历史对话】：{history_text}\n【用户当前问题】：{state['query']}"
     try:
-        resp = llm.invoke(msg)
+        resp = _provider_model("intent").invoke(msg)
         res = extract_json(resp.content.strip())
     except Exception:
         return _set_failure(state, "intent_model_error", DECISION_FAILURE_MESSAGE)
@@ -632,7 +645,7 @@ def judge_enough(state: AgentState) -> AgentState:
 """
     msg = prompt + f"\n【历史对话】：{history_text}\n【用户当前问题】：{state['query']}\n【已有文档】：{chunk_text}"
     try:
-        resp = llm.invoke(msg)
+        resp = _provider_model("judge").invoke(msg)
         res = _extract_evidence_decision(resp.content.strip())
     except Exception:
         return _set_failure(state, "evidence_model_error", EVIDENCE_DECISION_FAILURE_MESSAGE)
@@ -640,7 +653,7 @@ def judge_enough(state: AgentState) -> AgentState:
         # One bounded format-repair call addresses local-model JSON drift;
         # it does not change the evidence or retrieval decision itself.
         try:
-            repaired = llm.invoke(msg + "\n上一轮输出不是有效 JSON。请只返回格式为 {\"enough\":true/false,\"new_query\":\"...\",\"clarification_question\":\"...\"} 的 JSON，不要添加任何文字。")
+            repaired = _provider_model("judge").invoke(msg + "\n上一轮输出不是有效 JSON。请只返回格式为 {\"enough\":true/false,\"new_query\":\"...\",\"clarification_question\":\"...\"} 的 JSON，不要添加任何文字。")
             res = _extract_evidence_decision(repaired.content.strip())
         except Exception:
             return _set_failure(state, "evidence_model_error", EVIDENCE_DECISION_FAILURE_MESSAGE)
@@ -679,7 +692,7 @@ def judge_enough(state: AgentState) -> AgentState:
 候选文档：{chunk_text}
 """
         try:
-            coverage_resp = llm.invoke(coverage_prompt)
+            coverage_resp = _provider_model("judge").invoke(coverage_prompt)
             coverage = _extract_json_list(coverage_resp.content.strip())
         except Exception:
             return _set_failure(state, "evidence_model_error", EVIDENCE_DECISION_FAILURE_MESSAGE)
@@ -899,7 +912,7 @@ def generate_reply(state: AgentState) -> AgentState:
 历史对话：{history_text}
 用户问题：{state['query']}
 """
-    generation_model = _generation_model(bool(state.get("need_retrieval")))
+    generation_model = _provider_model("generation", bool(state.get("need_retrieval")))
     try:
         resp = generation_model.invoke(prompt)
         raw_answer = _response_text(resp).strip()
