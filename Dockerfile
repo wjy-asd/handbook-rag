@@ -10,6 +10,7 @@ COPY src ./src
 COPY config ./config
 COPY scripts ./scripts
 COPY docs ./docs
+COPY frontend ./frontend
 COPY .env.example ./.env.example
 
 ENV PYTHONUNBUFFERED=1

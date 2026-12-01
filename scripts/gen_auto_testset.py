@@ -1,71 +1,49 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-import nest_asyncio
-nest_asyncio.apply()
+"""Generate a small Ragas test set from preprocessed handbook blocks."""
+from __future__ import annotations
+
+import argparse
 import json
-import pandas as pd
 from pathlib import Path
-from langchain_core.documents import Document
-from langchain_ollama import ChatOllama, OllamaEmbeddings
-from ragas.testset import TestsetGenerator
-from ragas.testset.synthesizers import default_query_distribution
-from ragas.llms import LangchainLLMWrapper
-from ragas.embeddings import LangchainEmbeddingsWrapper
 
-# ========== 配置 ==========
-BASE_DIR = Path(__file__).parent.parent
-BLOCKS_PATH = BASE_DIR / "data" / "processed" / "student_handbook_blocks.json"
-OUTPUT_CSV = BASE_DIR / "data" / "processed" / "auto_testset.csv"
-EVAL_READY_CSV = BASE_DIR / "data" / "processed" / "rag_eval_ready.csv"
 
-# 校验文件是否存在
-if not BLOCKS_PATH.exists():
-    raise FileNotFoundError(f"blocks文件不存在：{BLOCKS_PATH.resolve()}")
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
-# 加载带层级的blocks
-with open(BLOCKS_PATH, "r", encoding="utf-8") as f:
-    raw_blocks = json.load(f)
 
-docs = []
-for block in raw_blocks:
-    content = block.get("content", "").strip()
-    if not content:
-        continue
-    meta = block.get("metadata", {})
-    docs.append(Document(page_content=content, metadata=meta))
-print(f"✅ 加载文档块数量：{len(docs)}")
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--blocks", type=Path, default=PROJECT_ROOT / "data" / "processed" / "student_handbook_blocks.json")
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--eval-output", type=Path, required=True)
+    parser.add_argument("--size", type=int, default=3)
+    parser.add_argument("--llm-model", default="qwen2.5:7b-instruct-q4_K_M")
+    parser.add_argument("--embedding-model", default="bge-m3")
+    args = parser.parse_args()
 
-# 初始化ollama模型，开启json格式约束，降低温度提升格式稳定性
-llm_raw = ChatOllama(
-    model="qwen2.5:7b-instruct-q4_K_M",
-    temperature=0.1,
-    format="json",
-    num_ctx=4096
-)
-emb_raw = OllamaEmbeddings(model="bge-m3")
+    import nest_asyncio
+    from langchain_core.documents import Document
+    from langchain_ollama import ChatOllama, OllamaEmbeddings
+    from ragas.embeddings import LangchainEmbeddingsWrapper
+    from ragas.llms import LangchainLLMWrapper
+    from ragas.testset import TestsetGenerator
+    from ragas.testset.synthesizers import default_query_distribution
 
-generator_llm = LangchainLLMWrapper(llm_raw)
-generator_emb = LangchainEmbeddingsWrapper(emb_raw)
+    nest_asyncio.apply()
+    if not args.blocks.is_file():
+        raise FileNotFoundError(f"blocks file does not exist: {args.blocks.resolve()}")
+    raw_blocks = json.loads(args.blocks.read_text(encoding="utf-8"))
+    docs = [Document(page_content=content, metadata=block.get("metadata", {})) for block in raw_blocks if (content := str(block.get("content", "")).strip())]
+    print(f"Loaded document blocks: {len(docs)}")
 
-generator = TestsetGenerator(
-    llm=generator_llm,
-    embedding_model=generator_emb
-)
+    generator_llm = LangchainLLMWrapper(ChatOllama(model=args.llm_model, temperature=0.1, format="json", num_ctx=4096))
+    generator = TestsetGenerator(llm=generator_llm, embedding_model=LangchainEmbeddingsWrapper(OllamaEmbeddings(model=args.embedding_model)))
+    frame = generator.generate_with_langchain_docs(docs, testset_size=args.size, query_distribution=default_query_distribution(generator_llm)).to_pandas()
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.eval_output.parent.mkdir(parents=True, exist_ok=True)
+    frame.to_csv(args.output, index=False, encoding="utf-8-sig")
+    frame[["question", "ground_truth"]].to_csv(args.eval_output, index=False, encoding="utf-8-sig")
+    print(f"Test set: {args.output.resolve()}")
+    print(f"Evaluation input: {args.eval_output.resolve()}")
 
-# 获取默认问题分布
-query_dist = default_query_distribution(generator_llm)
 
-# 先生成少量测试，降低压力
-testset = generator.generate_with_langchain_docs(
-    docs,
-    testset_size=3,
-    query_distribution=query_dist
-)
-
-df = testset.to_pandas()
-df.to_csv(OUTPUT_CSV, index=False, encoding="utf-8-sig")
-
-eval_df = df[["question", "ground_truth"]].copy()
-eval_df.to_csv(EVAL_READY_CSV, index=False, encoding="utf-8-sig")
-print(f"\n✅ 完整测试集保存：{OUTPUT_CSV.resolve()}")
-print(f"✅ 评估输入文件：{EVAL_READY_CSV.resolve()}")
+if __name__ == "__main__":
+    main()

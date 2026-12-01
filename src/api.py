@@ -17,6 +17,7 @@ from uuid import uuid4
 from src.agent_graph import run_agent_state, configure_retriever
 from src.document_manager import DocumentManager
 from src.reranker import RerankerError
+from src.runtime_config import get_poppler_path
 from pydantic import BaseModel, Field
 
 try:
@@ -237,9 +238,13 @@ def create_app(manager: Optional[DocumentManager] = None):
             raise HTTPException(status_code=404, detail="原始 PDF 不可用")
         try:
             from pdf2image import convert_from_path
+            poppler_path = get_poppler_path()
+            render_options = {}
+            if poppler_path:
+                render_options["poppler_path"] = poppler_path
             images = convert_from_path(str(source), dpi=150, first_page=page,
                                        last_page=page, fmt="png", thread_count=1,
-                                       timeout=30)
+                                       timeout=30, **render_options)
         except Exception as exc:
             raise HTTPException(status_code=503, detail=f"PDF 页面渲染不可用: {type(exc).__name__}") from exc
         if not images:

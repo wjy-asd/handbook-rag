@@ -222,48 +222,192 @@ class AgentGraphReliabilityTests(unittest.TestCase):
         self.assertEqual(state["answer_citation_ids"], ["chunk-test"])
         self.assertEqual(state["answer_citation_status"], "verified_provenance_only")
 
+    def test_generation_prompt_uses_reverse_map_and_excludes_navigation(self):
+        navigation = {
+            "content": "第一章 学籍管理",
+            "metadata": {
+                "documentId": "doc-test", "chunkId": "nav-1",
+                "fileName": "handbook.pdf", "source": "handbook.pdf",
+                "pageStart": 5, "pageEnd": 5, "heading": "第一章 学籍管理",
+            },
+        }
+        body = {
+            "content": "学生申请转专业须完成规定的必修课程。",
+            "metadata": {
+                "documentId": "doc-test", "chunkId": "body-1",
+                "fileName": "handbook.pdf", "source": "handbook.pdf",
+                "pageStart": 6, "pageEnd": 6, "heading": "转专业条件",
+            },
+        }
+        self.retriever = FakeRetriever(chunks=[navigation, body])
+        agent_graph.chroma_client = self.retriever
+        agent_graph.llm = FakeLLM([
+            '{"need_retrieval":true,"rewrite_query":"转专业条件"}',
+            '{"enough":true,"new_query":""}',
+            '{"answer":"申请转专业须完成规定的必修课程。","citationRefs":["E1"]}',
+        ])
+
+        state = agent_graph.run_agent_state("转专业需要什么条件？", max_retrieval_attempts=1)
+
+        self.assertEqual(state["evidence_ref_map"], {"E1": "body-1"})
+        self.assertEqual(state["chunk_id_to_ref"], {"body-1": "E1"})
+        self.assertIn("evidenceRef=E1; evidenceRole=content", agent_graph.llm.calls[2])
+        self.assertNotIn("第一章 学籍管理", agent_graph.llm.calls[2])
+        self.assertEqual(state["answer_citation_ids"], ["body-1"])
+        self.assertEqual(state["answer_citation_status"], "verified_provenance_only")
+
+    def test_navigation_only_results_retry_once_then_refuse(self):
+        navigation = {
+            "content": "第一章 学籍管理",
+            "metadata": {
+                "documentId": "doc-test", "chunkId": "nav-1",
+                "fileName": "handbook.pdf", "source": "handbook.pdf",
+                "pageStart": 5, "pageEnd": 5, "heading": "第一章 学籍管理",
+            },
+        }
+        self.retriever = FakeRetriever(chunks=[navigation])
+        agent_graph.chroma_client = self.retriever
+        agent_graph.llm = FakeLLM([
+            '{"need_retrieval":true,"rewrite_query":"转专业条件"}',
+        ])
+
+        state = agent_graph.run_agent_state("转专业需要什么条件？", max_retrieval_attempts=2)
+
+        self.assertEqual(state["final_answer"], agent_graph.NO_ANSWER_MESSAGE)
+        self.assertEqual(state["failure_reason"], "evidence_insufficient")
+        self.assertEqual(state["retrieval_attempts"], 2)
+        self.assertEqual(self.retriever.calls, 2)
+        self.assertEqual(len(agent_graph.llm.calls), 1)
+
+    def test_navigation_citation_triggers_one_retrieval_and_rebuilds_maps(self):
+        navigation = {
+            "content": "第一章 学籍管理",
+            "metadata": {
+                "documentId": "doc-test", "chunkId": "nav-1",
+                "fileName": "handbook.pdf", "source": "handbook.pdf",
+                "pageStart": 5, "pageEnd": 5, "heading": "第一章 学籍管理",
+            },
+        }
+        first_body = {
+            "content": "本章包含学籍管理规定。",
+            "metadata": {
+                "documentId": "doc-test", "chunkId": "body-1",
+                "fileName": "handbook.pdf", "source": "handbook.pdf",
+                "pageStart": 6, "pageEnd": 6,
+            },
+        }
+        second_body = {
+            "content": "学生申请转专业须完成规定的必修课程。",
+            "metadata": {
+                "documentId": "doc-test", "chunkId": "body-2",
+                "fileName": "handbook.pdf", "source": "handbook.pdf",
+                "pageStart": 7, "pageEnd": 7,
+            },
+        }
+
+        class SequenceRetriever:
+            def __init__(self):
+                self.calls = 0
+
+            def query(self, query_embedding, top_k):
+                self.calls += 1
+                return [navigation, first_body] if self.calls == 1 else [second_body]
+
+        sequence = SequenceRetriever()
+        agent_graph.chroma_client = sequence
+        agent_graph.llm = FakeLLM([
+            '{"need_retrieval":true,"rewrite_query":"转专业条件"}',
+            '{"enough":true,"new_query":""}',
+            '{"answer":"学籍管理见第一章。","citationChunkIds":["nav-1"]}',
+            '{"enough":true,"new_query":""}',
+            '{"answer":"申请转专业须完成规定的必修课程。","citationRefs":["E1"]}',
+        ])
+
+        state = agent_graph.run_agent_state("转专业需要什么条件？", max_retrieval_attempts=2)
+
+        self.assertEqual(sequence.calls, 2)
+        self.assertEqual(state["citation_retry_count"], 1)
+        self.assertEqual(state["retrieval_attempts"], 2)
+        self.assertEqual(state["evidence_ref_map"], {"E1": "body-2"})
+        self.assertEqual(state["chunk_id_to_ref"], {"body-2": "E1"})
+        self.assertEqual(state["answer_citation_ids"], ["body-2"])
+        self.assertEqual(state["answer_citation_status"], "verified_provenance_only")
+        self.assertEqual(state["final_answer"], "申请转专业须完成规定的必修课程。")
+
+    def test_navigation_citation_at_limit_fails_closed(self):
+        navigation = {
+            "content": "第一章 学籍管理",
+            "metadata": {
+                "documentId": "doc-test", "chunkId": "nav-1",
+                "fileName": "handbook.pdf", "source": "handbook.pdf",
+                "pageStart": 5, "pageEnd": 5, "heading": "第一章 学籍管理",
+            },
+        }
+        body = {
+            "content": "本章包含学籍管理规定。",
+            "metadata": {
+                "documentId": "doc-test", "chunkId": "body-1",
+                "fileName": "handbook.pdf", "source": "handbook.pdf",
+                "pageStart": 6, "pageEnd": 6,
+            },
+        }
+        self.retriever = FakeRetriever(chunks=[navigation, body])
+        agent_graph.chroma_client = self.retriever
+        agent_graph.llm = FakeLLM([
+            '{"need_retrieval":true,"rewrite_query":"转专业条件"}',
+            '{"enough":true,"new_query":""}',
+            '{"answer":"学籍管理见第一章。","citationChunkIds":["nav-1"]}',
+        ])
+
+        state = agent_graph.run_agent_state("转专业需要什么条件？", max_retrieval_attempts=1)
+
+        self.assertEqual(state["answer_citation_status"], "navigation_only_citation")
+        self.assertEqual(state["failure_reason"], "answer_citation_navigation_only")
+        self.assertEqual(state["final_answer"], agent_graph.NO_ANSWER_MESSAGE)
+        self.assertEqual(state["citation_retry_count"], 0)
+
     def test_missing_rule_condition_is_detected_without_selecting_a_branch(self):
-        chunks = [{"content": "A档银奖：700元；B档银奖：100元；C档银奖：20元。", "metadata": {}}]
+        chunks = [{"content": "国家级银奖：701元；省级银奖：103元；校级银奖：29元。", "metadata": {}}]
         result = agent_graph._missing_rule_condition("我获得银奖有多少钱？", [], chunks)
         self.assertIsNotNone(result)
         self.assertIn("国家级", result["clarification"])
 
     def test_rule_condition_is_not_flagged_when_level_is_given(self):
-        chunks = [{"content": "A档银奖：700元；B档银奖：100元；C档银奖：20元。", "metadata": {}}]
+        chunks = [{"content": "国家级银奖：701元；省级银奖：103元；校级银奖：29元。", "metadata": {}}]
         self.assertIsNone(agent_graph._missing_rule_condition("我获得国家级银奖有多少钱？", [], chunks))
 
     def test_competition_stage_alias_satisfies_rule_level_condition(self):
-        chunks = [{"content": "A档银奖：700元；B档银奖：100元；C档银奖：20元。", "metadata": {}}]
+        chunks = [{"content": "国家级银奖：701元；省级银奖：103元；校级银奖：29元。", "metadata": {}}]
         self.assertIsNone(agent_graph._missing_rule_condition("我参加了省赛，奖金有多少钱？", [], chunks))
 
     def test_invalid_judge_can_use_only_strong_direct_evidence_recovery(self):
         self.retriever = FakeRetriever(chunks=[{
-            "content": "参加区域级示例活动者，每次记2个测试积分；获奖另按活动类别认定。",
+            "content": "示例规则：代表学校参加区域级模拟活动者，每次加2个测试积分。",
             "metadata": {"documentId": "doc-test", "chunkId": "chunk-test", "fileName": "rules.txt",
                           "source": "rules.txt", "pageStart": 187, "pageEnd": 189},
         }])
         agent_graph.chroma_client = self.retriever
         agent_graph.llm = FakeLLM([
-            '{"need_retrieval":true,"rewrite_query":"省赛参赛加分"}',
+            '{"need_retrieval":true,"rewrite_query":"区域级示例活动积分"}',
             "不是JSON",
             "仍然不是JSON",
-            '{"answer":"代表学校参加省级及以上竞赛，每次加2分；未获奖不影响这条参赛规定。","citationRefs":["E1"]}',
+            '{"answer":"代表学校参加区域级模拟活动者，每次加2个测试积分。","citationRefs":["E1"]}',
         ])
 
         state = agent_graph.run_agent_state(
-            "我代表学校参加了省赛，但是没有获奖，可以加多少分？", max_retrieval_attempts=1)
+            "我代表学校参加区域级模拟活动，但是没有获奖，可以加多少测试积分？", max_retrieval_attempts=1)
 
         self.assertEqual(state["evidence_guard"], "direct_phrase_recovery")
         self.assertEqual(state["answer_citation_status"], "verified_provenance_only")
 
     def test_team_reward_does_not_become_personal_amount(self):
-        chunks = [{"content": "示例活动团队奖励700元。", "metadata": {}}]
-        result = agent_graph._team_person_scope_ambiguity("是不是我一个人能拿700元？", chunks)
+        chunks = [{"content": "示例活动团队奖励701元。", "metadata": {}}]
+        result = agent_graph._team_person_scope_ambiguity("是不是我一个人能拿701元？", chunks)
         self.assertIsNotNone(result)
 
     def test_generation_cannot_select_one_unresolved_rule_branch(self):
         self.retriever = FakeRetriever(chunks=[{
-            "content": "A档银奖：700元；B档银奖：100元；C档银奖：20元。",
+            "content": "国家级银奖：701元；省级银奖：103元；校级银奖：29元。",
             "metadata": {"documentId": "doc-test", "chunkId": "chunk-test", "fileName": "rules.txt",
                           "source": "rules.txt", "pageStart": 313, "pageEnd": 313},
         }])
@@ -271,12 +415,12 @@ class AgentGraphReliabilityTests(unittest.TestCase):
         agent_graph.llm = FakeLLM([
             '{"need_retrieval":true,"rewrite_query":"银奖奖金"}',
             '{"enough":true,"new_query":""}',
-            '{"answer":"根据示例规则可以获得700元。","citationRefs":["E1"]}',
+            '{"answer":"根据示例规则可以获得701元。","citationRefs":["E1"]}',
         ])
 
         state = agent_graph.run_agent_state("我获得银奖有多少钱？", max_retrieval_attempts=1)
 
-        self.assertNotIn("70000元", state["final_answer"])
+        self.assertNotIn("701元", state["final_answer"])
         self.assertIn("多个适用条件", state["final_answer"])
         self.assertEqual(state["answer_citation_status"], "verified_provenance_only")
 
@@ -569,9 +713,9 @@ class AgentGraphReliabilityTests(unittest.TestCase):
 
     def test_metric_mismatch_is_detected_without_inferring_a_value(self):
         self.assertTrue(agent_graph._metric_mismatch(
-            "A类活动三级及以上结果折算多少测试积分？", "可以获得8个测试积分。"))
+            "示例活动奖金是多少？", "可以获得8个测试积分。"))
         self.assertFalse(agent_graph._metric_mismatch(
-            "A类活动三级及以上结果折算多少测试积分？", "示例结果折算为8个测试积分。"))
+            "示例活动奖金是多少？", "示例活动奖金为8元。"))
 
 
 if __name__ == "__main__":

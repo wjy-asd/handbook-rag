@@ -28,11 +28,28 @@ class RetrieverRouterTests(unittest.TestCase):
         def hybrid(query, top_k):
             seen.append(top_k)
             return [{"chunkId": f"h{i}", "content": str(i)} for i in range(top_k)]
-        reranker = CallableReranker(lambda query, content: float(content))
+        reranker = CallableReranker(lambda query, content: float(content) / 11.0)
         router = RetrieverRouter(self.vector, hybrid, reranker, mode="hybrid_reranker", candidate_k=12)
         result = router.retrieve("q", top_k=3)
         self.assertEqual(seen, [12])
         self.assertEqual([item["chunkId"] for item in result], ["h11", "h10", "h9"])
+
+    def test_navigation_candidate_is_filtered_before_expensive_reranker(self):
+        scored = []
+        def hybrid(query, top_k):
+            return [
+                {"chunkId": "nav", "content": "第一章", "metadata": {"heading": "第一章"}},
+                {"chunkId": "body", "content": "学校规定申请条件为完成必修课程。", "metadata": {}},
+            ]
+        reranker = CallableReranker(
+            lambda query, content: scored.append(content) or (1.0 if content == "第一章" else 0.5)
+        )
+        router = RetrieverRouter(
+            self.vector, hybrid, reranker, mode="hybrid_reranker", candidate_k=12
+        )
+        result = router.retrieve("申请条件", top_k=2)
+        self.assertEqual([item["chunkId"] for item in result], ["body"])
+        self.assertEqual(scored, ["学校规定申请条件为完成必修课程。"])
 
     def test_missing_backend_is_rejected(self):
         with self.assertRaises(RetrieverModeError):

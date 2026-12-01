@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Any, Callable, Dict, Iterable, List, Protocol
 import json
-import re
+import math
 import time
 import os
 
@@ -31,11 +31,20 @@ class CallableReranker:
         self.scorer = scorer
 
     def score(self, query: str, content: str, metadata: Dict[str, Any]) -> float:
-        return float(self.scorer(query, content))
+        return _bounded_score(self.scorer(query, content), "Callable reranker")
 
 
 class RerankerError(RuntimeError):
     """Raised when a local reranker cannot return a validated numeric score."""
+
+
+def _bounded_score(value: Any, source: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise RerankerError(f"{source} did not return a numeric score")
+    score = float(value)
+    if not math.isfinite(score) or not 0.0 <= score <= 1.0:
+        raise RerankerError(f"{source} score must be finite and within [0, 1]")
+    return score
 
 
 class Qwen3TransformersReranker:
@@ -106,9 +115,7 @@ class Qwen3TransformersReranker:
             logits = self.model(**inputs).logits[:, -1, :]
         pair_logits = logits[:, [self.false_token_id, self.true_token_id]]
         probability = self._torch.softmax(pair_logits, dim=1)[0, 1].item()
-        if not isinstance(probability, (int, float)) or not 0.0 <= float(probability) <= 1.0:
-            raise RerankerError("Qwen3 yes/no logits 未产生有效概率")
-        return float(probability)
+        return _bounded_score(probability, "Qwen3 yes/no logits")
 
 
 class SentenceTransformersReranker:
@@ -147,19 +154,49 @@ class SentenceTransformersReranker:
             score = float(value[0])
         except Exception as exc:
             raise RerankerError(f"CrossEncoder 推理失败: {exc}") from exc
-        if not (score == score and score not in (float("inf"), float("-inf"))):
-            raise RerankerError("CrossEncoder 返回 NaN/Inf")
-        return score
+        return _bounded_score(score, "CrossEncoder")
 
 
 class OllamaReranker:
-    """Strict Ollama adapter; never converts a generation into a score silently."""
-    def __init__(self, model_name: str = "sam860/qwen3-reranker:0.6b-Q8_0",
-                 base_url: str = None, timeout: float = 60.0):
-        self.model_name = model_name
-        self.base_url = (base_url or os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")).rstrip("/")
+    """Strict JSON-judge adapter for an explicitly configured Ollama model.
+
+    This is not a CrossEncoder. The known Qwen3-Reranker GGUF exposed through
+    Ollama's generation endpoint is intentionally not used as a default.
+    """
+
+    def __init__(self, model_name: str | None = None, base_url: str | None = None,
+                 timeout: float = 60.0, max_attempts: int = 2):
+        self.model_name = (
+            model_name or os.getenv("RAG_OLLAMA_RERANK_MODEL", "").strip()
+        )
+        if not self.model_name:
+            raise RerankerError(
+                "Ollama JSON judge requires explicit RAG_OLLAMA_RERANK_MODEL; "
+                "the incompatible Qwen3 reranker GGUF is not a default"
+            )
+        self.base_url = (
+            base_url
+            or os.getenv("RAG_OLLAMA_BASE_URL")
+            or os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
+        ).rstrip("/")
         self.timeout = timeout
+        self.max_attempts = max(1, min(int(max_attempts), 2))
         self.last_latency_seconds = None
+        self.last_response_shape = None
+
+    @staticmethod
+    def _parse_score(raw: Any) -> float:
+        if not isinstance(raw, str):
+            raise RerankerError("Ollama JSON judge response must be a JSON string")
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise RerankerError("Ollama JSON judge returned non-JSON output") from exc
+        if not isinstance(parsed, dict) or set(parsed) != {"score"}:
+            raise RerankerError(
+                "Ollama JSON judge must return exactly one field: score"
+            )
+        return _bounded_score(parsed["score"], "Ollama JSON judge")
 
     def score(self, query: str, content: str, metadata: Dict[str, Any]) -> float:
         global requests
@@ -168,31 +205,42 @@ class OllamaReranker:
             requests = requests_module
 
         prompt = (
-            "Return only JSON: {\"score\": number}. Score relevance from 0 to 1.\n"
-            f"Query: {query}\nCandidate: {content}"
+            "You are a relevance judge. Compare the query with the candidate.\n"
+            "Return exactly one JSON object with no other text: {\"score\": number}.\n"
+            "Use 1.0 for directly answering evidence, 0.5 for partial relevance, "
+            "and 0.0 for unrelated text. The score must be between 0 and 1.\n"
+            f"<query>{query}</query>\n<candidate>{content}</candidate>"
         )
-        started = time.perf_counter()
-        response = requests.post(
-            f"{self.base_url}/api/generate",
-            json={"model": self.model_name, "prompt": prompt, "stream": False,
-                  "format": "json", "options": {"temperature": 0}},
-            timeout=self.timeout,
-        )
-        self.last_latency_seconds = time.perf_counter() - started
-        response.raise_for_status()
-        body = response.json()
-        raw = body.get("response", "")
-        try:
-            parsed = json.loads(raw)
-        except (TypeError, json.JSONDecodeError) as exc:
-            match = re.search(r"\{.*\}", str(raw), re.S)
-            if not match:
-                raise RerankerError("reranker 未返回 JSON score") from exc
-            parsed = json.loads(match.group(0))
-        score = parsed.get("score") if isinstance(parsed, dict) else None
-        if not isinstance(score, (int, float)) or not 0 <= float(score) <= 1:
-            raise RerankerError("reranker 返回缺少 0-1 score")
-        return float(score)
+        last_error: Exception | None = None
+        for _attempt in range(self.max_attempts):
+            started = time.perf_counter()
+            try:
+                response = requests.post(
+                    f"{self.base_url}/api/generate",
+                    json={
+                        "model": self.model_name,
+                        "prompt": prompt,
+                        "stream": False,
+                        "format": "json",
+                        "options": {"temperature": 0},
+                    },
+                    timeout=self.timeout,
+                )
+                self.last_latency_seconds = time.perf_counter() - started
+                response.raise_for_status()
+                body = response.json()
+                self.last_response_shape = (
+                    sorted(body) if isinstance(body, dict) else type(body).__name__
+                )
+                raw = body.get("response") if isinstance(body, dict) else None
+                return self._parse_score(raw)
+            except RerankerError as exc:
+                last_error = exc
+            except Exception as exc:
+                last_error = RerankerError(
+                    f"Ollama JSON judge request failed: {type(exc).__name__}"
+                )
+        raise last_error or RerankerError("Ollama JSON judge failed")
 
 
 def rerank(
@@ -205,10 +253,13 @@ def rerank(
     for original_rank, candidate in enumerate(candidates, start=1):
         item = dict(candidate)
         item["originalRank"] = original_rank
-        item["rerankScore"] = reranker.score(
-            query,
-            item.get("content", ""),
-            item.get("metadata", {}),
+        item["rerankScore"] = _bounded_score(
+            reranker.score(
+                query,
+                item.get("content", ""),
+                item.get("metadata", {}),
+            ),
+            "Reranker",
         )
         scored.append(item)
     scored.sort(key=lambda item: (-item["rerankScore"], item["originalRank"], str(item.get("chunkId", item.get("id", "")))))

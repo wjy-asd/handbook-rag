@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from typing import Any, Callable, Dict, List
 
+from src.citation import classify_evidence_role
 from src.reranker import IdentityReranker, rerank
 
 
@@ -60,5 +61,12 @@ class RetrieverRouter:
         candidate_k = self.candidate_k if self.mode == "hybrid_reranker" else top_k
         candidates = list(self.hybrid_retrieve(query, candidate_k))
         if self.mode == "hybrid_reranker":
-            return rerank(query, candidates, self.reranker or IdentityReranker(), top_k=top_k)
+            factual_candidates = [
+                item for item in candidates
+                if classify_evidence_role(item) == "content"
+            ]
+            return rerank(
+                query, factual_candidates,
+                self.reranker or IdentityReranker(), top_k=top_k,
+            )
         return candidates[:top_k]

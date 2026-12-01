@@ -17,7 +17,9 @@ from src.vector_store import ChromaStore
 from src.embedding import OllamaEmbedding
 from src.citation import (
     assign_evidence_refs,
+    build_evidence_ref_maps,
     build_citations,
+    classify_evidence_role,
     resolve_evidence_refs,
     validate_citations,
     validate_answer_citations,
@@ -126,6 +128,9 @@ class AgentState(TypedDict):
     answer_citation_ids: Optional[List[str]]
     answer_citation_refs: Optional[List[str]]
     evidence_ref_map: Optional[Dict[str, str]]
+    chunk_id_to_ref: Optional[Dict[str, str]]
+    citation_retry_pending: bool
+    citation_retry_count: int
     answer_status: Optional[str]
     clarification_question: Optional[str]
     evidence_guard: Optional[str]
@@ -274,6 +279,14 @@ def _set_failure(state: AgentState, reason: str, message: str) -> AgentState:
     state["failure_reason"] = reason
     state["final_answer"] = message
     return state
+
+
+def _factual_chunks(chunks: List[dict]) -> List[dict]:
+    """Return only chunks that can support factual answer generation."""
+    return [
+        chunk for chunk in chunks or []
+        if classify_evidence_role(chunk) == "content"
+    ]
 
 
 def _safe_non_retrieval_query(query: str) -> bool:
@@ -596,8 +609,11 @@ def retrieve_docs(state: AgentState) -> AgentState:
             chunks = chroma_client.query(query_embedding=vec, top_k=4)
     except Exception:
         return _set_failure(state, "retrieval_error", RETRIEVAL_FAILURE_MESSAGE)
+    state["citation_retry_pending"] = False
     state["context_chunks"] = chunks
-    state["evidence_ref_map"] = assign_evidence_refs(chunks)
+    ref_to_chunk_id, chunk_id_to_ref = build_evidence_ref_maps(chunks)
+    state["evidence_ref_map"] = ref_to_chunk_id
+    state["chunk_id_to_ref"] = chunk_id_to_ref
     state["citations"] = build_citations(chunks)
     return state
 
@@ -615,7 +631,19 @@ def judge_enough(state: AgentState) -> AgentState:
     # later valid decision can be routed to no_answer as evidence_insufficient.
     state["failure_reason"] = None
     history_text = "\n".join([f"{item['role']}:{item['content']}" for item in state["chat_history"]])
-    chunk_text = "\n".join([f"元数据:{c['metadata']} 内容:{c['content']}" for c in state["context_chunks"]])
+    factual_chunks = _factual_chunks(state.get("context_chunks") or [])
+    chunk_text = "\n".join([
+        f"证据角色:{classify_evidence_role(c)} 元数据:{c.get('metadata', {})} 内容:{c.get('content', '')}"
+        for c in state.get("context_chunks") or []
+    ])
+    if not factual_chunks:
+        state["info_enough"] = False
+        state["retrieve_query"] = (
+            f"{state.get('query', '')} 正文 具体规定".strip()
+        )
+        if state.get("retrieval_attempts", 0) >= _max_attempts(state):
+            state["failure_reason"] = "evidence_insufficient"
+        return state
     prompt = """
 严格硬性要求：
 1. 只输出标准半角JSON，禁止任何额外文字
@@ -700,7 +728,7 @@ def judge_enough(state: AgentState) -> AgentState:
             return _set_failure(state, "evidence_decision_invalid", EVIDENCE_DECISION_FAILURE_MESSAGE)
         normalized = []
         valid_ids = {str(c.get("metadata", {}).get("chunkId", c.get("chunkId", "")))
-                     for c in state.get("context_chunks") or []}
+                     for c in factual_chunks}
         for index, item in enumerate(coverage):
             if not isinstance(item, dict) or not isinstance(item.get("supported"), bool):
                 return _set_failure(state, "evidence_decision_invalid", EVIDENCE_DECISION_FAILURE_MESSAGE)
@@ -737,9 +765,9 @@ def judge_enough(state: AgentState) -> AgentState:
     # selecting one row. Keep the table answerable, but force generation to
     # list the supported branches and ask for the missing user fact.
     branch_gap = _missing_rule_condition(
-        state.get("query", ""), state.get("chat_history") or [], state.get("context_chunks") or [])
+        state.get("query", ""), state.get("chat_history") or [], factual_chunks)
     team_gap = _team_person_scope_ambiguity(
-        state.get("query", ""), state.get("context_chunks") or [])
+        state.get("query", ""), factual_chunks)
     if not state.get("subquestion_judgments") and (branch_gap or team_gap):
         state["info_enough"] = True
         state["evidence_guard"] = "missing_rule_condition" if branch_gap else "team_person_scope"
@@ -751,14 +779,14 @@ def judge_enough(state: AgentState) -> AgentState:
     # applying them to the whole request would incorrectly discard a valid
     # answer for the supported part.
     scope_guard = (not state.get("subquestion_judgments")) and state["info_enough"] and _missing_scope_qualifier(
-            state.get("query", ""), state.get("context_chunks") or [])
+            state.get("query", ""), factual_chunks)
     if scope_guard:
         # General policy text cannot establish a current schedule, personal
         # record, roster, or quota fact when the corresponding qualifier is
         # absent from evidence.
         state["info_enough"] = False
     if not state["info_enough"] and _strong_direct_evidence_match(
-            state.get("query", ""), state.get("context_chunks") or []):
+            state.get("query", ""), factual_chunks):
         # Keep the judge in the graph, but recover a clear false negative only
         # when retrieved evidence contains a direct query phrase.
         state["info_enough"] = True
@@ -793,17 +821,20 @@ def generate_reply(state: AgentState) -> AgentState:
     history_text = "\n".join([f"{item['role']}:{item['content']}" for item in state["chat_history"]])
     generation_rule_gap = None
     if state["need_retrieval"]:
+        factual_context = _factual_chunks(state.get("context_chunks") or [])
         generation_rule_gap = _missing_rule_condition(
-            state.get("query", ""), state.get("chat_history") or [], state.get("context_chunks") or [])
+            state.get("query", ""), state.get("chat_history") or [], factual_context)
         if not state.get("evidence_ref_map"):
-            state["evidence_ref_map"] = assign_evidence_refs(state.get("context_chunks") or [])
+            ref_to_chunk_id, chunk_id_to_ref = build_evidence_ref_maps(factual_context)
+            state["evidence_ref_map"] = ref_to_chunk_id
+            state["chunk_id_to_ref"] = chunk_id_to_ref
         # Re-evaluate the generic rule-scope guard immediately before
         # generation.  This is intentionally request-local and makes the
         # safety decision independent of an earlier router/state merge.
         if not state.get("evidence_guard"):
             branch_gap = generation_rule_gap
             team_gap = _team_person_scope_ambiguity(
-                state.get("query", ""), state.get("context_chunks") or [])
+                state.get("query", ""), factual_context)
             if branch_gap or team_gap:
                 state["evidence_guard"] = "missing_rule_condition" if branch_gap else "team_person_scope"
                 if branch_gap:
@@ -817,7 +848,9 @@ def generate_reply(state: AgentState) -> AgentState:
         non_award_query = any(marker in str(state.get("query") or "")
                               for marker in ("没有获奖", "未获奖", "未中奖", "没有得奖"))
         generation_limit = 3 if non_award_query else 6
-        ranked_chunks = list(state["context_chunks"] or [])
+        ranked_chunks = factual_context
+        if not ranked_chunks:
+            return _set_failure(state, "evidence_insufficient", NO_ANSWER_MESSAGE)
         if non_award_query:
             participation_chunks = [
                 item for item in ranked_chunks
@@ -848,7 +881,16 @@ def generate_reply(state: AgentState) -> AgentState:
                 break
         # The short-reference map must match exactly what the model can see;
         # hidden candidates must never be selectable through the whitelist.
-        state["evidence_ref_map"] = assign_evidence_refs(generation_chunks)
+        ref_to_chunk_id, chunk_id_to_ref = build_evidence_ref_maps(generation_chunks)
+        state["evidence_ref_map"] = ref_to_chunk_id
+        state["chunk_id_to_ref"] = chunk_id_to_ref
+        generation_chunks = [
+            item for item in generation_chunks
+            if str((item.get("metadata") or {}).get("chunkId") or item.get("chunkId") or "")
+            in chunk_id_to_ref
+        ]
+        if not generation_chunks:
+            return _set_failure(state, "citation_metadata_missing", CITATION_FAILURE_MESSAGE)
         for item in generation_chunks:
             metadata = item.get("metadata", {})
             page_start = metadata.get("pageStart", metadata.get("page", "未知"))
@@ -856,10 +898,12 @@ def generate_reply(state: AgentState) -> AgentState:
             pages = metadata.get("pages")
             location = f"来源页集合={pages}" if pages else f"第{page_start}-{page_end}页"
             chunk_id = metadata.get("chunkId", item.get("chunkId", "未知"))
-            ref = (state.get("evidence_ref_map") or {}).get(str(chunk_id), "")
+            ref = (state.get("chunk_id_to_ref") or {}).get(str(chunk_id), "")
             # The model sees only a request-local short ref. The full ID stays
             # server-side and is never selected by page-number-like text.
-            chunk_list.append(f"【evidenceRef={ref}】（{location}）{item['content']}")
+            chunk_list.append(
+                f"【evidenceRef={ref}; evidenceRole=content】（{location}）{item['content']}"
+            )
         context = "\n".join(chunk_list)
         partial_guidance = ""
         if state.get("subquestion_judgments"):
@@ -893,11 +937,13 @@ def generate_reply(state: AgentState) -> AgentState:
 3. citationRefs 只能选择本轮参考文档中显示的完整 evidenceRef；无法支持时返回空数组和拒答 answer
 4. 不要输出 chunkId、页码、文件名或其他替代值；服务端会安全映射 citationRefs
    本轮唯一允许的 citationRefs 白名单为：{json.dumps(sorted((state.get('evidence_ref_map') or {}).keys()), ensure_ascii=False)}
-5. 语言简洁，承接上文语义
-6. 逐项核对问题对象、类别、参赛/获奖状态、级别、时间和身份等限定条件；
+5. 只能引用实际展示且标记为 evidenceRole=content 的 E#；目录、标题、章节名和页码导航
+   不能作为事实依据，不得据此推断或编造答案。没有正文证据时必须说明无法从知识库确认。
+6. 语言简洁，承接上文语义
+7. 逐项核对问题对象、类别、参赛/获奖状态、级别、时间和身份等限定条件；
    只有正文明确适用的规则才能回答。相似关键词或不同类别条款不能互相替代。
-7. 如果文档没有证明具体项目属于某个类别，必须明确说明无法确认适用条款，不能推断分数。
-8. 对数值回答必须保留原文中的指标名称、单位、制度名称和适用条件；成绩折算分、
+8. 如果文档没有证明具体项目属于某个类别，必须明确说明无法确认适用条款，不能推断分数。
+9. 对数值回答必须保留原文中的指标名称、单位、制度名称和适用条件；成绩折算分、
    五育分、学分、金额、比例、名次等不能互相改名或换算。若无法确认指标对应关系，
    只能说明差异和缺失条件，不能给出合并后的数字。
 {partial_guidance}
@@ -970,7 +1016,7 @@ def generate_reply(state: AgentState) -> AgentState:
         except Exception:
             pass
         if isinstance(structured, dict) and isinstance(structured.get("answer"), str):
-            context_text = "\n".join(str(item.get("content") or "") for item in state.get("context_chunks") or [])
+            context_text = "\n".join(str(item.get("content") or "") for item in factual_context)
             repaired_answer = _safe_metric_label_repair(
                 state.get("query", "") + "\n" + history_text,
                 structured["answer"], context_text,
@@ -1012,7 +1058,7 @@ def generate_reply(state: AgentState) -> AgentState:
         # Bounded repair only asks the model to preserve the same answer and
         # choose IDs from the same context. It never invents or widens IDs.
         try:
-            repaired = generation_model.invoke(prompt + f"\n上一轮输出不是有效结构化 JSON：{raw_answer[:1000]}\n请只输出合法 JSON，并仅使用上下文中的 citationChunkIds。")
+            repaired = generation_model.invoke(prompt + f"\n上一轮输出不是有效结构化 JSON：{raw_answer[:1000]}\n请只输出合法 JSON，并仅使用上下文中的 citationRefs。")
             repaired_text = _response_text(repaired).strip()
             repaired_structured = _extract_structured_answer(repaired_text)
             if isinstance(repaired_structured, dict):
@@ -1023,9 +1069,10 @@ def generate_reply(state: AgentState) -> AgentState:
             pass
     if citation_kind is not None:
         allowed_ids = {str((item.get("metadata") or {}).get("chunkId"))
-                       for item in state.get("context_chunks") or []
+                       for item in _factual_chunks(state.get("context_chunks") or [])
                        if (item.get("metadata") or {}).get("chunkId")}
-        ref_map = state.get("evidence_ref_map") or assign_evidence_refs(state.get("context_chunks") or [])
+        ref_map = state.get("evidence_ref_map") or assign_evidence_refs(
+            _factual_chunks(state.get("context_chunks") or []))
         state["evidence_ref_map"] = ref_map
         if citation_kind == "refs":
             mapped_ids, ref_status = resolve_evidence_refs(citation_values, ref_map)
@@ -1131,10 +1178,41 @@ def validate_citation_records(state: AgentState) -> AgentState:
     return state
 
 
+def _prepare_bounded_citation_retry(state: AgentState, reason: str) -> bool:
+    """Prepare at most one additional retrieval after citation rejection."""
+    retry_count = int(state.get("citation_retry_count", 0) or 0)
+    attempts = int(state.get("retrieval_attempts", 0) or 0)
+    if retry_count >= 1 or attempts >= _max_attempts(state):
+        return False
+
+    query = str(state.get("query") or "").strip()
+    state["citation_retry_count"] = retry_count + 1
+    state["citation_retry_pending"] = True
+    state["retrieve_query"] = (
+        f"{query} 正文 具体规定".strip()
+        if reason == "navigation_only_citation" else query
+    )
+    state["failure_reason"] = None
+    state["final_answer"] = ""
+    state["answer_status"] = None
+    state["answer_citation_ids"] = None
+    state["answer_citation_refs"] = None
+    state["evidence_ref_map"] = {}
+    state["chunk_id_to_ref"] = {}
+    state["info_enough"] = None
+    state["evidence_guard"] = None
+    state["subquestion_judgments"] = None
+    return True
+
+
 def validate_answer_citation_records(state: AgentState) -> AgentState:
     """Post-generation provenance check, separate from evidence validation."""
     if not state.get("need_retrieval"):
         state["answer_citation_status"] = "not_applicable"
+        return state
+    if state.get("failure_reason") and not (
+            state.get("failure_reason") or "").startswith("generation_"):
+        state["answer_citation_status"] = "not_run_previous_failure"
         return state
     if (state.get("failure_reason") or "").startswith("generation_"):
         state["answer_citation_status"] = "not_run_generation_failure"
@@ -1164,18 +1242,23 @@ def validate_answer_citation_records(state: AgentState) -> AgentState:
             state["failure_reason"] = "answer_scope_unverified"
             state["final_answer"] = "当前引用未能确认该数值适用于‘参赛但未获奖’的情况，暂不安全给出具体分值。"
             return state
-    _valid, reason = validate_answer_citations(
+    valid, reason = validate_answer_citations(
         state.get("final_answer", ""),
         state.get("citations") or [],
         state.get("answer_citation_ids"),
     )
     state["answer_citation_status"] = reason
-    if reason == "answer_citation_not_in_context":
-        state["failure_reason"] = "answer_citation_invalid"
-        state["final_answer"] = CITATION_FAILURE_MESSAGE
-    elif reason == "candidate_sources_only":
-        state["failure_reason"] = "answer_citation_missing"
-        state["final_answer"] = ANSWER_CITATION_REQUIRED_MESSAGE
+    if not valid:
+        if _prepare_bounded_citation_retry(state, reason):
+            return state
+        state["citation_retry_pending"] = False
+        if reason == "candidate_sources_only":
+            state["failure_reason"] = "answer_citation_missing"
+        elif reason == "navigation_only_citation":
+            state["failure_reason"] = "answer_citation_navigation_only"
+        else:
+            state["failure_reason"] = "answer_citation_invalid"
+        state["final_answer"] = NO_ANSWER_MESSAGE
     return state
 
 
@@ -1220,6 +1303,8 @@ def build_agent_graph():
     workflow.add_conditional_edges("retrieve_docs", route_retrieval_result)
     workflow.add_edge("generate_reply", "validate_answer_citations")
     def route_answer_citation_validation(s: AgentState):
+        if s.get("citation_retry_pending"):
+            return "retrieve_docs"
         return "no_answer" if s.get("failure_reason") else END
     workflow.add_conditional_edges("validate_answer_citations", route_answer_citation_validation)
     workflow.add_edge("no_answer", END)
@@ -1254,6 +1339,9 @@ def run_agent_state(
         "answer_citation_ids": None,
         "answer_citation_refs": None,
         "evidence_ref_map": {},
+        "chunk_id_to_ref": {},
+        "citation_retry_pending": False,
+        "citation_retry_count": 0,
         "answer_status": None,
         "clarification_question": None,
         "evidence_guard": None,

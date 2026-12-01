@@ -1,8 +1,9 @@
 import unittest
 
 from src.citation import (
-    assign_evidence_refs, build_citations, resolve_citation_ids,
-    resolve_evidence_refs, validate_answer_citations, validate_citations,
+    assign_evidence_refs, build_citations, build_evidence_ref_maps,
+    classify_evidence_role, resolve_citation_ids, resolve_evidence_refs,
+    validate_answer_citations, validate_citations,
 )
 
 
@@ -43,6 +44,13 @@ class CitationTests(unittest.TestCase):
         valid, reason = validate_citations([citation], [self.chunk])
         self.assertFalse(valid)
         self.assertEqual(reason, "citation_chunk_not_in_context")
+
+    def test_citation_with_wrong_page_is_rejected(self):
+        citation = build_citations([self.chunk])[0]
+        citation["pageStart"] = 99
+        valid, reason = validate_citations([citation], [self.chunk])
+        self.assertFalse(valid)
+        self.assertEqual(reason, "citation_provenance_mismatch:pageStart")
 
     def test_post_generation_validates_chunk_reference(self):
         citations = build_citations([self.chunk])
@@ -93,12 +101,53 @@ class CitationTests(unittest.TestCase):
         self.assertEqual(resolve_evidence_refs(["E99"], refs)[1], "evidence_ref_not_in_request")
         self.assertEqual(resolve_evidence_refs(["E1", "E1"], refs)[1], "duplicate_evidence_ref")
 
+    def test_bidirectional_evidence_maps_support_multiple_documents(self):
+        second = {
+            "content": "另一份制度正文",
+            "metadata": {
+                **self.chunk["metadata"],
+                "documentId": "doc-2",
+                "chunkId": "chunk-2",
+                "fileName": "second.pdf",
+                "source": "second.pdf",
+                "pageStart": 7,
+                "pageEnd": 7,
+            },
+        }
+        ref_to_chunk_id, chunk_id_to_ref = build_evidence_ref_maps([self.chunk, second])
+        self.assertEqual(ref_to_chunk_id, {"E1": "chunk-1", "E2": "chunk-2"})
+        self.assertEqual(chunk_id_to_ref, {"chunk-1": "E1", "chunk-2": "E2"})
+        citations = build_citations([self.chunk, second])
+        self.assertEqual(
+            [(item["documentId"], item["pageStart"], item["chunkId"]) for item in citations],
+            [("doc-1", 12, "chunk-1"), ("doc-2", 7, "chunk-2")],
+        )
+
+    def test_navigation_chunks_do_not_receive_factual_evidence_refs(self):
+        navigation = {
+            **self.chunk,
+            "content": "第一章",
+            "metadata": {**self.chunk["metadata"], "chunkId": "nav-1", "heading": "第一章"},
+        }
+        ref_to_chunk_id, chunk_id_to_ref = build_evidence_ref_maps([navigation, self.chunk])
+        self.assertEqual(classify_evidence_role(navigation), "navigation")
+        self.assertEqual(ref_to_chunk_id, {"E1": "chunk-1"})
+        self.assertEqual(chunk_id_to_ref, {"chunk-1": "E1"})
+
     def test_navigation_only_reference_cannot_support_fact(self):
         citation = build_citations([{**self.chunk, "content": "第一章",
                                      "metadata": {**self.chunk["metadata"], "heading": "第一章"}}])[0]
         valid, reason = validate_answer_citations("事实", [citation], ["chunk-1"])
         self.assertFalse(valid)
         self.assertEqual(reason, "navigation_only_citation")
+
+    def test_duplicate_answer_reference_is_rejected(self):
+        citations = build_citations([self.chunk])
+        valid, reason = validate_answer_citations(
+            "事实", citations, ["chunk-1", "chunk-1"]
+        )
+        self.assertFalse(valid)
+        self.assertEqual(reason, "duplicate_answer_citation")
 
     def test_structured_model_id_trailing_punctuation_is_tolerated(self):
         citations = build_citations([self.chunk])

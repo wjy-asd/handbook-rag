@@ -4,6 +4,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import src.agent_graph as agent_graph
+from src.citation import classify_evidence_role
 from src.document_ingestion import build_page_aware_chunks
 from src.retriever_router import V2VectorRetriever
 from src.vector_store_v2 import ChromaV2Store
@@ -32,13 +33,21 @@ class FakeSmokeLLM:
 
 class V2FakeE2ETests(unittest.TestCase):
     def test_page_chunks_to_chroma_router_graph_and_citation(self):
-        blocks = [{"page": 1, "content": "第一章 奖学金\n第一条 申请条件", "type": "text"}]
+        blocks = [{
+            "page": 1,
+            "content": "第一章 奖学金\n第一条 申请条件\n申请人应完成规定课程并提交材料。",
+            "type": "text",
+        }]
         chunks = build_page_aware_chunks(
             blocks, file_name="fixture.pdf", document_id="smoke-doc", document_hash="hash"
         )
         # Use the generated stable ID in the fake answer rather than inventing
         # a second fixture format.
-        chunk_id = chunks[0]["metadata"]["chunkId"]
+        factual_chunks = [
+            item for item in chunks if classify_evidence_role(item) == "content"
+        ]
+        self.assertEqual(len(factual_chunks), 1)
+        chunk_id = factual_chunks[0]["metadata"]["chunkId"]
 
         class SmokeLLM(FakeSmokeLLM):
             def invoke(self, prompt):

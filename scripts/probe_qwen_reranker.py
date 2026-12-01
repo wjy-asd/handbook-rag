@@ -1,8 +1,11 @@
 """Probe the local Ollama model without treating generation as reranking."""
 from __future__ import annotations
 
+import argparse
 import json
+import os
 import time
+from pathlib import Path
 import requests
 
 
@@ -22,6 +25,15 @@ def build_prompt(query: str, document: str) -> str:
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--model", default=os.getenv("RAG_OLLAMA_RERANK_MODEL"))
+    parser.add_argument("--base-url", default=os.getenv(
+        "OLLAMA_BASE_URL", "http://127.0.0.1:11434"
+    ))
+    parser.add_argument("--output")
+    args = parser.parse_args()
+    if not args.model:
+        parser.error("--model or RAG_OLLAMA_RERANK_MODEL is required")
     cases = [
         ("What is the capital of China?", "The capital of China is Beijing."),
         ("What is the capital of China?", "The library closes at nine in the evening."),
@@ -31,9 +43,9 @@ def main() -> None:
     for query, document in cases:
         started = time.perf_counter()
         response = requests.post(
-            "http://localhost:11434/api/generate",
+            f"{args.base_url.rstrip('/')}/api/generate",
             json={
-                "model": "sam860/qwen3-reranker:0.6b-Q8_0",
+                "model": args.model,
                 "prompt": build_prompt(query, document),
                 "raw": True,
                 "stream": False,
@@ -51,7 +63,12 @@ def main() -> None:
             "elapsedSeconds": round(time.perf_counter() - started, 3),
             "response": response.json(),
         })
-    print(json.dumps(outputs, ensure_ascii=False, indent=2))
+    serialized = json.dumps(outputs, ensure_ascii=False, indent=2)
+    if args.output:
+        output = Path(args.output).resolve()
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(serialized, encoding="utf-8")
+    print(serialized)
 
 
 if __name__ == "__main__":

@@ -101,6 +101,7 @@ class HierarchicalTextSplitter:
         parents = []
         current = None
         current_metadata = {"chapter": "", "article": "", "section": ""}
+        previous_page = None
 
         def flush():
             nonlocal current
@@ -124,6 +125,16 @@ class HierarchicalTextSplitter:
 
         for page_block in sorted(page_blocks, key=lambda item: item.get("page", 0)):
             page_no = page_block.get("page")
+            if (
+                current is not None
+                and isinstance(previous_page, int)
+                and isinstance(page_no, int)
+                and page_no > previous_page + 1
+            ):
+                # A bounded import may contain sparse physical pages. Do not
+                # describe an unclassified chunk as spanning pages that were
+                # never parsed; continuous pages may still share a section.
+                flush()
             content = page_block.get("content", "") or ""
             parser_type = page_block.get("parserType", page_block.get("type", "unknown"))
             # Parser adapters are external boundaries.  A malformed adapter
@@ -158,6 +169,7 @@ class HierarchicalTextSplitter:
                         current["pages"].append(page_no)
                 if current and parser_type not in current["parserTypes"]:
                     current["parserTypes"].append(parser_type)
+            previous_page = page_no
         flush()
 
         def make_id(kind, content, page_start, page_end, parent_id=None):

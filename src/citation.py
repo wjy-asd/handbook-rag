@@ -6,6 +6,79 @@ from typing import Any, Dict, Iterable, List, Tuple
 
 
 REQUIRED_CITATION_FIELDS = ("documentId", "chunkId", "fileName", "source")
+PROVENANCE_LOCATION_FIELDS = (
+    "pageStart", "pageEnd", "lineStart", "lineEnd", "pages",
+    "paragraphIndex", "tableIndex",
+)
+NAVIGATION_BLOCK_TYPES = {
+    "heading", "title", "toc", "table_of_contents", "navigation",
+    "page_number", "page-number",
+}
+
+
+def _normalized_text(value: Any) -> str:
+    return re.sub(r"\s+", "", str(value or "")).strip()
+
+
+def _chunk_id(chunk: Dict[str, Any]) -> str:
+    metadata = chunk.get("metadata") or {}
+    return str(metadata.get("chunkId") or chunk.get("chunkId") or "").strip()
+
+
+def classify_evidence_role(chunk: Dict[str, Any]) -> str:
+    """Classify whether a chunk can support a factual answer.
+
+    Navigation chunks remain useful retrieval candidates, but they must not be
+    exposed as factual evidence.  The classification is deliberately based on
+    explicit metadata and exact heading/title matches; it does not rewrite or
+    otherwise change the existing chunk structure.
+    """
+    metadata = chunk.get("metadata") or {}
+    explicit_role = str(
+        chunk.get("evidenceRole") or metadata.get("evidenceRole") or ""
+    ).strip().lower()
+    if explicit_role in {"content", "navigation"}:
+        return explicit_role
+
+    block_type = str(
+        metadata.get("blockType") or chunk.get("blockType") or ""
+    ).strip().lower()
+    if block_type in NAVIGATION_BLOCK_TYPES:
+        return "navigation"
+
+    content = str(chunk.get("content") or "").strip()
+    normalized_content = _normalized_text(content)
+    if not normalized_content:
+        return "navigation"
+
+    navigation_labels = {
+        _normalized_text(metadata.get(field) or chunk.get(field))
+        for field in ("heading", "title", "section", "chapter", "article")
+    }
+    navigation_labels.discard("")
+    if normalized_content in navigation_labels:
+        return "navigation"
+    if normalized_content.lower() in {"目录", "contents", "tableofcontents"}:
+        return "navigation"
+    return "content"
+
+
+def build_evidence_ref_maps(
+        chunks: Iterable[Dict[str, Any]],
+) -> Tuple[Dict[str, str], Dict[str, str]]:
+    """Build exact request-local maps in both directions for factual chunks."""
+    ref_to_chunk_id: Dict[str, str] = {}
+    chunk_id_to_ref: Dict[str, str] = {}
+    for chunk in chunks:
+        if classify_evidence_role(chunk) != "content":
+            continue
+        chunk_id = _chunk_id(chunk)
+        if not chunk_id or chunk_id in chunk_id_to_ref:
+            continue
+        ref = f"E{len(ref_to_chunk_id) + 1}"
+        ref_to_chunk_id[ref] = chunk_id
+        chunk_id_to_ref[chunk_id] = ref
+    return ref_to_chunk_id, chunk_id_to_ref
 
 
 def assign_evidence_refs(chunks: Iterable[Dict[str, Any]]) -> Dict[str, str]:
@@ -14,12 +87,8 @@ def assign_evidence_refs(chunks: Iterable[Dict[str, Any]]) -> Dict[str, str]:
     The map is deliberately derived only from the current context.  It is
     never persisted or inferred from page numbers.
     """
-    result: Dict[str, str] = {}
-    for index, chunk in enumerate(chunks, 1):
-        chunk_id = (chunk.get("metadata") or {}).get("chunkId")
-        if chunk_id:
-            result[f"E{index}"] = str(chunk_id)
-    return result
+    ref_to_chunk_id, _chunk_id_to_ref = build_evidence_ref_maps(chunks)
+    return ref_to_chunk_id
 
 
 def resolve_evidence_refs(refs: Iterable[str], ref_map: Dict[str, str]) -> Tuple[List[str], str]:
@@ -53,14 +122,7 @@ def build_citations(chunks: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
         content = str(chunk.get("content") or "").strip()
         citation["evidenceText"] = content[:1200]
         citation["exactQuote"] = citation["evidenceText"]
-        heading = str(metadata.get("heading") or metadata.get("title") or "").strip()
-        normalized_content = re.sub(r"\s+", "", content)
-        normalized_heading = re.sub(r"\s+", "", heading)
-        # A heading can navigate to evidence but cannot by itself support a
-        # concrete fact. Keep it visible and label its semantic role.
-        citation["evidenceRole"] = "navigation" if (
-            normalized_heading and normalized_content == normalized_heading
-        ) else "content"
+        citation["evidenceRole"] = classify_evidence_role(chunk)
         file_type = str(metadata.get("fileType") or "pdf").lower()
         citation["previewType"] = "pdf_page" if file_type == "pdf" else "text"
         citation["sourceLocator"] = {
@@ -80,11 +142,10 @@ def validate_citations(
         context_chunks: Iterable[Dict[str, Any]],
 ) -> Tuple[bool, str]:
     chunks = list(context_chunks)
-    allowed = {
-        str((chunk.get("metadata") or {}).get("chunkId"))
-        for chunk in chunks
-        if (chunk.get("metadata") or {}).get("chunkId")
+    context_by_id = {
+        _chunk_id(chunk): chunk for chunk in chunks if _chunk_id(chunk)
     }
+    allowed = set(context_by_id)
     citation_list = list(citations)
     if not citation_list:
         return False, "no_valid_citations"
@@ -98,6 +159,16 @@ def validate_citations(
             return False, "citation_chunk_not_in_context"
         if chunk_id in seen:
             return False, "duplicate_citation_chunk"
+        expected_chunk = context_by_id[chunk_id]
+        expected_metadata = expected_chunk.get("metadata") or {}
+        for field in REQUIRED_CITATION_FIELDS:
+            if str(citation.get(field)) != str(expected_metadata.get(field)):
+                return False, f"citation_provenance_mismatch:{field}"
+        for field in PROVENANCE_LOCATION_FIELDS:
+            if field in citation and citation.get(field) != expected_metadata.get(field):
+                return False, f"citation_provenance_mismatch:{field}"
+        if citation.get("evidenceRole") != classify_evidence_role(expected_chunk):
+            return False, "citation_provenance_mismatch:evidenceRole"
         seen.add(chunk_id)
     return True, "ok"
 

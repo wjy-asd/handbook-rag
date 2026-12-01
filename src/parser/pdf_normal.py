@@ -13,15 +13,14 @@ from pathlib import Path
 from typing import List, Dict, Optional
 
 
-# ===================== 全局配置（后续建议迁移至config.yaml统一管理） =====================
+_project_root = Path(__file__).resolve().parents[2]
+_local_ocr_python = _project_root / "env_ocr" / "Scripts" / "python.exe"
 ENV_OCR_PYTHON = os.getenv(
     "RAG_OCR_PYTHON",
-    "python"
-    if os.path.exists("python")
-    else sys.executable,
+    str(_local_ocr_python) if _local_ocr_python.exists() else sys.executable,
 )
-OCR_SCRIPT_PATH = os.getenv("RAG_OCR_SCRIPT", str(Path(__file__).with_name("pdf_ocr.py")))
-# ====================================================
+OCR_MODULE = os.getenv("RAG_OCR_MODULE", "src.parser.pdf_ocr")
+OCR_SCRIPT_PATH = os.getenv("RAG_OCR_SCRIPT", "").strip()
 
 
 def parse_single_page(page) -> Dict:
@@ -40,24 +39,36 @@ def run_ocr_spec_pages(pdf_path: str, need_ocr_pages: List[int]) -> List[Dict]:
     if not need_ocr_pages:
         return []
     page_arg = ",".join(str(p) for p in need_ocr_pages)
-    cmd = [ENV_OCR_PYTHON, OCR_SCRIPT_PATH, pdf_path, page_arg]
+    if not Path(ENV_OCR_PYTHON).is_file():
+        raise RuntimeError(
+            "OCR Python 不存在；请设置 RAG_OCR_PYTHON 或使用当前 uv 环境"
+        )
+    cmd = (
+        [ENV_OCR_PYTHON, OCR_SCRIPT_PATH, pdf_path, page_arg]
+        if OCR_SCRIPT_PATH
+        else [ENV_OCR_PYTHON, "-m", OCR_MODULE, pdf_path, page_arg]
+    )
     print(f"开始本批OCR 页码 {need_ocr_pages}")
 
+    child_env = os.environ.copy()
+    child_env.setdefault("PYTHONIOENCODING", "utf-8")
     proc = subprocess.Popen(
         cmd,
         stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT
+        stderr=subprocess.STDOUT,
+        cwd=str(_project_root),
+        env=child_env,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     all_lines = []
     while True:
-        raw_line = proc.stdout.readline()
-        if not raw_line and proc.poll() is not None:
+        line = proc.stdout.readline()
+        if not line and proc.poll() is not None:
             break
-        if raw_line:
-            try:
-                line = raw_line.decode("gbk").rstrip()
-            except Exception:
-                line = raw_line.decode("utf-8", errors="replace").rstrip()
+        if line:
+            line = line.rstrip()
             print(line)
             all_lines.append(line)
     proc.wait(timeout=300)

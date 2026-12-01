@@ -42,19 +42,14 @@ htmlcov/
 # 原始文档和流水线生成产物不纳入版本控制
 data/raw/
 data/processed/
-# chroma向量数据库缓存
+# 所有运行产物、Chroma、上传副本、PID 和 OCR 中间文件
+artifacts/
 data/chroma_db/
-artifacts/vector_db/
-artifacts/service_v2/
-artifacts/vector_db_v2/
-artifacts/full_pdf_acceptance_*/
-artifacts/multidoc_demo/
-artifacts/semantic_generalization_*/
-# Root-level diagnostic reports and local service logs are runtime outputs;
-# keep them out of source commits while preserving the isolated data rules.
-artifacts/*.json
-artifacts/*.jsonl
-artifacts/*.log
+*.sqlite3
+*.sqlite
+*.db
+*.pid
+*.pdf
 # 运行后生成的处理文件（可选：如果想保留chunks样本就注释下面两行）
 # data/processed/*.json
 # data/processed/*.txt
@@ -62,6 +57,7 @@ artifacts/*.log
 # ========== 日志、临时文件 ==========
 logs/
 *.log
+*.tmp
 tmp/
 temp/
 env_api_repro/
@@ -73,3 +69,21 @@ Thumbs.db
 
 # ========== 本地私有配置（如果后续新增config.yaml有密钥可以放开） ==========
 # config/config.yaml
+
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.secret
+
+# ========== 本地模型权重与缓存 ==========
+*.gguf
+*.safetensors
+*.pdiparams
+*.pdmodel
+*.onnx
+*.bin
+.paddlex/
+.paddleocr/

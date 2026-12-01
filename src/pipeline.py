@@ -75,6 +75,7 @@ def ingest_pdf_v2(
         document_id: str | None = None,
         document_hash: str | None = None,
         out_chunks_path: str | Path | None = None,
+        gate_report: dict | None = None,
 ):
     """Bounded V2 entry point; selected physical pages are mandatory."""
     if not page_numbers:
@@ -88,6 +89,7 @@ def ingest_pdf_v2(
         source=source or str(pdf_path),
         document_id=document_id,
         document_hash=document_hash,
+        gate_report=gate_report,
     )
     if out_chunks_path is not None:
         output = Path(out_chunks_path)

@@ -1,71 +1,46 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-import nest_asyncio
-nest_asyncio.apply()
-import pandas as pd
-from datasets import Dataset
-from ragas import evaluate
-from ragas.metrics import faithfulness, answer_relevancy, context_precision, context_recall, answer_correctness
-from langchain_ollama import ChatOllama, OllamaEmbeddings
-# 复用你自己的RAG链路，src代码完全不用改动
-from src.rag_chain import RAGChain
+"""Evaluate the project RAG chain with Ragas and export bad cases."""
+from __future__ import annotations
 
-# ========== 配置 ==========
-TEST_CSV = "../data/processed/rag_eval_ready.csv"
-RESULT_CSV = "../data/processed/rag_eval_result.csv"
-BADCASE_CSV = "../data/processed/rag_badcase.csv"
+import argparse
+from pathlib import Path
 
-# 初始化你的RAG
-rag = RAGChain()
 
-# ragas裁判模型
-judge_llm = ChatOllama(model="qwen2.5:7b-instruct-q4_K_M", temperature=0)
-emb = OllamaEmbeddings(model="bge-m3")
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--input", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--badcases", type=Path, required=True)
+    parser.add_argument("--llm-model", default="qwen2.5:7b-instruct-q4_K_M")
+    parser.add_argument("--embedding-model", default="bge-m3")
+    args = parser.parse_args()
 
-# 读取测试集，批量调用RAG
-df_test = pd.read_csv(TEST_CSV, encoding="utf-8-sig")
-samples = []
-for _, row in df_test.iterrows():
-    q = row["question"]
-    gt = row["ground_truth"]
-    res = rag.query(q, top_k=5)
-    real_contexts = [s["content"] for s in res["sources"]]
-    samples.append({
-        "question": q,
-        "contexts": real_contexts,
-        "answer": res["answer"],
-        "ground_truth": gt
-    })
+    import nest_asyncio
+    import pandas as pd
+    from datasets import Dataset
+    from langchain_ollama import ChatOllama, OllamaEmbeddings
+    from ragas import evaluate
+    from ragas.metrics import answer_correctness, answer_relevancy, context_precision, context_recall, faithfulness
+    from src.rag_chain import RAGChain
 
-ds = Dataset.from_list(samples)
+    nest_asyncio.apply()
+    rag = RAGChain()
+    frame = pd.read_csv(args.input, encoding="utf-8-sig")
+    samples = []
+    for _, row in frame.iterrows():
+        result = rag.query(row["question"], top_k=5)
+        samples.append({"question": row["question"], "contexts": [source["content"] for source in result["sources"]], "answer": result["answer"], "ground_truth": row["ground_truth"]})
+    metrics = [faithfulness, answer_relevancy, context_precision, context_recall, answer_correctness]
+    result = evaluate(Dataset.from_list(samples), metrics=metrics, llm=ChatOllama(model=args.llm_model, temperature=0), embeddings=OllamaEmbeddings(model=args.embedding_model))
+    print(result)
+    output = result.to_pandas()
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.badcases.parent.mkdir(parents=True, exist_ok=True)
+    output.to_csv(args.output, index=False, encoding="utf-8-sig")
+    names = ["faithfulness", "answer_relevancy", "context_precision", "context_recall", "answer_correctness"]
+    badcases = output[(output[names] < 0.6).any(axis=1)]
+    badcases.to_csv(args.badcases, index=False, encoding="utf-8-sig")
+    print(f"Bad cases: {len(badcases)} -> {args.badcases.resolve()}")
 
-# ragas评估
-result = evaluate(
-    ds,
-    metrics=[faithfulness, answer_relevancy, context_precision, context_recall, answer_correctness],
-    llm=judge_llm,
-    embeddings=emb
-)
-print("===== 评估汇总指标 =====")
-print(result)
-df_res = result.to_pandas()
-df_res.to_csv(RESULT_CSV, index=False, encoding="utf-8-sig")
 
-# 提取badcase
-threshold = {
-    "faithfulness": 0.6,
-    "answer_relevancy": 0.6,
-    "context_precision": 0.6,
-    "context_recall": 0.6,
-    "answer_correctness": 0.6
-}
-bad_df = df_res[
-    (df_res["faithfulness"] < threshold["faithfulness"]) |
-    (df_res["answer_relevancy"] < threshold["answer_relevancy"]) |
-    (df_res["context_precision"] < threshold["context_precision"]) |
-    (df_res["context_recall"] < threshold["context_recall"]) |
-    (df_res["answer_correctness"] < threshold["answer_correctness"])
-]
-bad_df.to_csv(BADCASE_CSV, index=False, encoding="utf-8-sig")
-print(f"\n✅ 评估结果：{RESULT_CSV}")
-print(f"✅ Badcase数量：{len(bad_df)}，保存至 {BADCASE_CSV}")
+if __name__ == "__main__":
+    main()

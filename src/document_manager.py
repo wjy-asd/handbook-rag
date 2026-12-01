@@ -74,19 +74,51 @@ class DocumentManager:
     @staticmethod
     def _progress(job: Dict[str, Any]) -> Dict[str, Any]:
         total = int(job.get("totalPages", 0))
-        completed = len(set(job.get("completedPages", [])))
-        failed = len(set(item.get("page") for item in job.get("failedPages", [])))
-        processed = completed + failed
+        completed_pages = set(job.get("completedPages", []))
+        failed_pages = {item.get("page") for item in job.get("failedPages", [])}
+        intercepted_pages = {
+            item.get("page") for item in job.get("interceptedPages", [])
+        }
+        completed = len(completed_pages)
+        failed = len(failed_pages)
+        intercepted = len(intercepted_pages)
+        processed = len(completed_pages | failed_pages | intercepted_pages)
         return {
             "processedPages": processed,
             "completedPages": completed,
+            "interceptedPages": intercepted,
             "failedPages": failed,
             "totalPages": total,
             "percent": round(processed * 100 / total, 2) if total else 0.0,
         }
 
+    @staticmethod
+    def _quality_summary(job: Dict[str, Any]) -> Dict[str, Any]:
+        counts = {
+            "success": 0,
+            "blank": 0,
+            "ocr_empty_nonblank": 0,
+            "low_quality": 0,
+            "failed": 0,
+        }
+        for item in job.get("pageQuality", {}).values():
+            status = item.get("status")
+            if status in counts:
+                counts[status] += 1
+        return {
+            "statusCounts": counts,
+            "acceptedPageCount": len(set(job.get("completedPages", []))),
+            "interceptedPageCount": len({
+                item.get("page") for item in job.get("interceptedPages", [])
+            }),
+            "failedPageCount": len({
+                item.get("page") for item in job.get("failedPages", [])
+            }),
+        }
+
     def _persist_job(self, job: Dict[str, Any]) -> None:
         job["progress"] = self._progress(job)
+        job["pageQualitySummary"] = self._quality_summary(job)
         with self._job_lock:
             self.jobs[job["jobId"]] = job
             self._save_jobs()
@@ -151,7 +183,9 @@ class DocumentManager:
             "status": "queued",
             "totalPages": total_pages,
             "completedPages": [],
+            "interceptedPages": [],
             "failedPages": [],
+            "pageQuality": {},
             "chunkCount": 0,
             "batchSize": self.job_batch_size,
             "resumeCount": 0,
@@ -177,11 +211,18 @@ class DocumentManager:
         job = self.get_import(job_id)
         if job is None:
             return None
-        if job.get("status") not in {"failed", "cancelled"}:
+        if job.get("status") not in {"failed", "partial", "cancelled"}:
             return job
         job["status"] = "queued"
         job["retryCount"] = int(job.get("retryCount", 0)) + 1
         job["failureReason"] = None
+        completed = set(job.get("completedPages", []))
+        job["interceptedPages"] = []
+        job["failedPages"] = []
+        job["pageQuality"] = {
+            page: item for page, item in job.get("pageQuality", {}).items()
+            if item.get("page") in completed
+        }
         self._persist_job(job)
         self._start_job(job_id)
         return job
@@ -204,18 +245,27 @@ class DocumentManager:
                     blocks = smart_parse_pdf_pages(str(source), batch_pages)
                     by_page = {int(block.get("page")): block for block in blocks}
                     failed = []
-                    good_blocks = []
+                    candidate_blocks = []
                     for page in batch_pages:
                         block = by_page.get(page)
-                        if block is None or block.get("error"):
-                            failed.append({"page": page, "error": (block or {}).get("error", "missing or failed page result")})
+                        if block is None or block.get("error") or block.get("ocrStatus") == "failed":
+                            failed.append({
+                                "page": page,
+                                "status": "failed",
+                                "source": (block or {}).get("source"),
+                                "error": (block or {}).get("error", "missing or failed page result"),
+                            })
                         else:
-                            good_blocks.append(block)
-                    if good_blocks:
+                            candidate_blocks.append(block)
+                    gate_report: Dict[str, Any] = {}
+                    chunks = []
+                    if candidate_blocks:
                         chunks = build_page_aware_chunks(
-                            good_blocks, file_name=job["fileName"], source=job["fileName"],
+                            candidate_blocks, file_name=job["fileName"], source=job["fileName"],
                             document_id=job["documentId"], document_hash=job["documentHash"],
+                            gate_report=gate_report,
                         )
+                    if chunks:
                         embeddings = self.embedder.embed_documents(
                             [chunk["content"] for chunk in chunks],
                             [chunk["metadata"]["chunkId"] for chunk in chunks],
@@ -224,11 +274,36 @@ class DocumentManager:
                         batch_file = self.jobs_root / job_id / "batches" / f"batch-{batch_pages[0]:04d}.json"
                         batch_file.write_text(json.dumps(chunks, ensure_ascii=False, indent=2), encoding="utf-8")
                         job["chunkCount"] = int(job.get("chunkCount", 0)) + len(chunks)
-                    job["completedPages"] = sorted(set(job.get("completedPages", [])) | {b.get("page") for b in good_blocks})
+                    accepted_pages = set(gate_report.get("acceptedPages", []))
+                    job["completedPages"] = sorted(
+                        set(job.get("completedPages", [])) | accepted_pages
+                    )
+                    existing_intercepted = {
+                        item["page"]: item for item in job.get("interceptedPages", [])
+                    }
+                    for item in gate_report.get("interceptedPages", []):
+                        existing_intercepted[item["page"]] = item
+                    job["interceptedPages"] = [
+                        existing_intercepted[key] for key in sorted(existing_intercepted)
+                    ]
                     existing_failed = {item["page"]: item for item in job.get("failedPages", [])}
-                    for item in failed:
+                    for item in failed + gate_report.get("failedPages", []):
                         existing_failed[item["page"]] = item
                     job["failedPages"] = [existing_failed[key] for key in sorted(existing_failed)]
+                    for block in blocks:
+                        page = block.get("page")
+                        if page is None:
+                            continue
+                        status = block.get("ocrStatus") if block.get("type") == "ocr" else "success"
+                        if status not in {"success", "blank", "ocr_empty_nonblank", "low_quality", "failed"}:
+                            status = "failed"
+                        quality = block.get("ocrQuality") if isinstance(block.get("ocrQuality"), dict) else {}
+                        job.setdefault("pageQuality", {})[str(page)] = {
+                            "page": page,
+                            "status": status,
+                            "source": block.get("source"),
+                            "reason": quality.get("reason") or block.get("error") or status,
+                        }
                     job["updatedAt"] = __import__("datetime").datetime.now().isoformat(timespec="seconds")
                     self._persist_job(job)
                 except Exception as exc:
@@ -240,28 +315,41 @@ class DocumentManager:
                     job["updatedAt"] = __import__("datetime").datetime.now().isoformat(timespec="seconds")
                     self._persist_job(job)
                     return
-            if job.get("failedPages"):
-                job["status"] = "failed"
-                job["failureReason"] = "部分页面处理失败，未标记为 Ready"
-                self._persist_job(job)
-                return
             batch_files = sorted((self.jobs_root / job_id / "batches").glob("batch-*.json"))
             all_chunks = []
             for batch_file in batch_files:
                 all_chunks.extend(json.loads(batch_file.read_text(encoding="utf-8")))
+            if not all_chunks:
+                job["status"] = "failed"
+                job["failureReason"] = "没有页面通过质量门禁，未创建可检索文档"
+                self._persist_job(job)
+                return
             (self.root / f"{job['documentId']}.chunks.json").write_text(
                 json.dumps(all_chunks, ensure_ascii=False, indent=2), encoding="utf-8")
+            has_actionable_intercepts = any(
+                item.get("status") in {"ocr_empty_nonblank", "low_quality"}
+                for item in job.get("interceptedPages", [])
+            )
+            final_status = (
+                "partial" if job.get("failedPages") or has_actionable_intercepts else "ready"
+            )
             record = {
                 "documentId": job["documentId"], "fileName": job["fileName"],
                 "documentHash": job["documentHash"], "fileType": "pdf",
                 "pages": all_pages, "totalPages": len(all_pages),
-                "chunkCount": len(all_chunks), "status": "ready",
+                "chunkCount": len(all_chunks), "status": final_status,
+                "pageQualitySummary": self._quality_summary(job),
+                "interceptedPages": job.get("interceptedPages", []),
+                "failedPages": job.get("failedPages", []),
             }
             self.registry[job["documentId"]] = record
             self._save_registry()
-            job["status"] = "ready"
+            job["status"] = final_status
             job["chunkCount"] = len(all_chunks)
-            job["failureReason"] = None
+            job["failureReason"] = (
+                "部分页面被质量门禁拦截；已成功页面保持可检索"
+                if final_status == "partial" else None
+            )
             self._persist_job(job)
         except Exception as exc:
             job["status"] = "failed"
@@ -290,21 +378,31 @@ class DocumentManager:
             if record["documentHash"] == digest:
                 return {**record, "duplicate": True}
         document_id = document_id_for(name, digest)
+        gate_report: Dict[str, Any] = {}
         chunks = ingest_pdf_v2(path, file_name=name, page_numbers=pages,
                                source=name, document_id=document_id,
-                               document_hash=digest)
+                               document_hash=digest, gate_report=gate_report)
+        if not chunks:
+            raise ValueError(
+                "所选页面均未通过 OCR 质量门禁，未写入向量数据库"
+            )
         embeddings = self.embedder.embed_documents(
             [chunk["content"] for chunk in chunks],
             [chunk["metadata"]["chunkId"] for chunk in chunks],
         )
         self.store.upsert_chunks(chunks, embeddings)
+        partial = bool(gate_report.get("failedPages")) or any(
+            item.get("status") in {"ocr_empty_nonblank", "low_quality"}
+            for item in gate_report.get("interceptedPages", [])
+        )
         record = {
             "documentId": document_id,
             "fileName": name,
             "documentHash": digest,
             "pages": pages,
             "chunkCount": len(chunks),
-            "status": "ready",
+            "status": "partial" if partial else "ready",
+            "pageQualitySummary": gate_report,
         }
         self.registry[document_id] = record
         self._save_registry()

@@ -41,11 +41,12 @@ def build_page_aware_chunks(
         document_id: Optional[str] = None,
         document_hash: Optional[str] = None,
         splitter: Optional[HierarchicalTextSplitter] = None,
+        gate_report: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     """Return cleaned, structure-aware chunks with complete provenance."""
     document_id = document_id or document_id_for(file_name, document_hash)
     splitter = splitter or HierarchicalTextSplitter()
-    page_blocks = preprocess_page_blocks(blocks)
+    page_blocks = preprocess_page_blocks(blocks, gate_report=gate_report)
     chunks = splitter.split_page_blocks(
         page_blocks,
         document_id=document_id,

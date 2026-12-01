@@ -3,6 +3,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import numpy as np
+
 from src import pipeline
 from src.document_ingestion import build_page_aware_chunks, document_id_for
 from src.parser import pdf_ocr
@@ -10,14 +12,14 @@ from src.preprocess import preprocess_page_blocks
 from src.splitter import HierarchicalTextSplitter
 
 
-class FakeImage:
-    def __init__(self, page):
-        self.page = page
-
-
 class FakeOcr:
-    def ocr(self, image, cls=True):
-        return [[[[[0, 0], [0, 0]], (f"OCR_PAGE_{image.page}", 0.99)]]]
+    def predict(self, image, **kwargs):
+        return [{
+            "rec_texts": [f"OCR_PAGE_{int(image[0, 0, 0])}"],
+            "rec_scores": [0.99],
+            "rec_polys": [[[0, 0], [1, 0], [1, 1], [0, 1]]],
+            "rec_boxes": [[0, 0, 1, 1]],
+        }]
 
 
 class DocumentIngestionTests(unittest.TestCase):
@@ -33,12 +35,16 @@ class DocumentIngestionTests(unittest.TestCase):
     def test_non_contiguous_ocr_pages_keep_their_mapping(self):
         calls = []
 
-        def fake_convert(path, first_page, last_page):
+        def fake_convert(path, first_page, last_page, **_kwargs):
             calls.append((first_page, last_page))
-            return [FakeImage(first_page)]
+            image = np.full((80, 120, 3), 255, dtype=np.uint8)
+            image[0, 0, 0] = first_page
+            image[20:30, 20:100] = 0
+            return [image]
 
         with patch.object(pdf_ocr, "convert_from_path", side_effect=fake_convert), \
                 patch.object(pdf_ocr, "ocr_engine", FakeOcr()), \
+                patch.object(pdf_ocr, "ocr_engine_major_version", 3, create=True), \
                 patch.object(pdf_ocr.np, "array", side_effect=lambda image: image):
             blocks = pdf_ocr.ocr_pdf_spec_pages("fixture.pdf", [2, 5, 8])
 
@@ -51,7 +57,7 @@ class DocumentIngestionTests(unittest.TestCase):
     def test_cross_page_structure_and_metadata(self):
         chunks = build_page_aware_chunks([
             {"page": 1, "content": "第一章 总则\n第一条 本条内容", "type": "text"},
-            {"page": 2, "content": "继续说明本条内容。", "type": "ocr"},
+            {"page": 2, "content": "继续说明本条内容。", "type": "ocr", "ocrStatus": "success"},
         ], file_name="handbook.pdf", document_hash="abc")
 
         self.assertEqual(len(chunks), 2)
@@ -62,6 +68,23 @@ class DocumentIngestionTests(unittest.TestCase):
         self.assertEqual(chunk["metadata"]["documentId"], document_id_for("handbook.pdf", "abc"))
         self.assertEqual(chunk["metadata"]["chunkId"], chunk["chunkId"])
         self.assertTrue(chunk["chunkHash"])
+
+    def test_sparse_pages_do_not_create_phantom_page_range(self):
+        chunks = build_page_aware_chunks([
+            {"page": 1, "content": "封面信息", "type": "text"},
+            {"page": 10, "content": "正文内容", "type": "text"},
+            {"page": 87, "content": "补考及格课程按实得成绩记载。", "type": "text"},
+        ], file_name="handbook.pdf", document_hash="sparse")
+
+        self.assertEqual(
+            [(item["metadata"]["pageStart"], item["metadata"]["pageEnd"])
+             for item in chunks],
+            [(1, 1), (10, 10), (87, 87)],
+        )
+        self.assertEqual(
+            [item["metadata"]["pages"] for item in chunks],
+            [[1], [10], [87]],
+        )
 
     def test_parent_child_ids_are_stable_and_correct(self):
         splitter = HierarchicalTextSplitter(max_chunk_size=20)

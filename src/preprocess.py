@@ -5,7 +5,9 @@
 拼接block、去页眉页脚、OCR错别字修复、合并硬换行
 """
 import re
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional
+
+from src.ocr_quality import summarize_page_gate
 
 
 def concat_blocks(blocks: List[Dict[str, Any]]) -> str:
@@ -94,7 +96,11 @@ def merge_hard_line_breaks_v2(text: str) -> str:
 
 def full_preprocess_blocks(blocks: List[Dict]) -> str:
     """完整预处理入口：blocks -> 清洗后的纯文本"""
-    text = concat_blocks(blocks)
+    admitted = [
+        block for block in blocks
+        if block.get("type") != "ocr" or block.get("ocrStatus") == "success"
+    ]
+    text = concat_blocks(admitted)
     text = remove_header_footer(text)
     text = fix_ocr_errors(text)
     text = normalize_structure(text)
@@ -102,15 +108,28 @@ def full_preprocess_blocks(blocks: List[Dict]) -> str:
     return text
 
 
-def preprocess_page_blocks(blocks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def preprocess_page_blocks(
+    blocks: List[Dict[str, Any]],
+    gate_report: Optional[Dict[str, Any]] = None,
+) -> List[Dict[str, Any]]:
     """Clean parsed pages without discarding their page-level provenance.
 
     The legacy ``full_preprocess_blocks`` API intentionally returns plain text
     and is kept for compatibility.  New ingestion code should use this
     function so every non-empty page remains traceable to the source parser.
     """
+    summary = summarize_page_gate(blocks)
+    if gate_report is not None:
+        gate_report.clear()
+        gate_report.update(summary)
+
     processed = []
     for block in blocks:
+        # OCR is fail-closed: only an explicitly classified success page may
+        # proceed to splitting, embedding and persistence. Text-layer parser
+        # pages are outside this OCR-specific gate and retain prior behavior.
+        if block.get("type") == "ocr" and block.get("ocrStatus") != "success":
+            continue
         page = block.get("page")
         content = block.get("content", "") or ""
         content = remove_header_footer(content)
